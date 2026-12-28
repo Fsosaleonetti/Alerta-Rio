@@ -29,6 +29,8 @@ URGENT_COOLDOWN_HOURS = 6
 # Mapeo de puertos en la tabla en vivo de Prefectura Naval Argentina -> series_id del INA
 PNA_PORT_TO_SERIES_ID: dict[str, int] = {
     "PARANACITO": 43,
+    "ANDRESITO": 8,
+    "IGUAZU": 9,
     "SANTA FE": 30,
     "ROSARIO": 34,
     "SAN PEDRO": 38,
@@ -81,6 +83,9 @@ class StationConfig:
 
 
 UPSTREAM_STATIONS: tuple[StationConfig, ...] = (
+    # Río Iguazú (cuenca alta)
+    StationConfig(8, "Andresito", "iguazu", alert=10.50, evacuation=13.50),
+    StationConfig(9, "Puerto Iguazú", "iguazu", alert=25.00, evacuation=28.00),
     # Río Paraná (bajada desde el norte)
     StationConfig(30, "Santa Fe", "parana", alert=5.30, evacuation=5.70),
     StationConfig(34, "Rosario", "parana", alert=5.00, evacuation=5.25),
@@ -793,7 +798,7 @@ def build_message(
         val = float(obs["valor"])
         history_lines.append(f"  • {dt}: <b>{val:.2f} m</b>")
 
-    grouped_lines: dict[str, list[str]] = {"parana": [], "uruguay": [], "tributary": [], "plata": []}
+    grouped_lines: dict[str, list[str]] = {"iguazu": [], "parana": [], "uruguay": [], "tributary": [], "plata": []}
     upstream_states: dict[str, list[str]] = {"evac": [], "alert": [], "normal": [], "nodata": []}
 
     for cfg in UPSTREAM_STATIONS:
@@ -853,6 +858,9 @@ def build_message(
         "",
         "🛰️ <b>Río Paraná (bajada desde el norte):</b>",
         *grouped_lines["parana"],
+        "",
+        "🌲 <b>Río Iguazú (cuenca alta):</b>",
+        *grouped_lines["iguazu"],
         "",
         "🏞️ <b>Río Uruguay y Represa Salto Grande:</b>",
         *grouped_lines["uruguay"],
@@ -948,7 +956,7 @@ def build_html_page(
         pct = 0
         history_html = '<div class="muted">Sin registros recientes</div>'
 
-    grouped_cards: dict[str, list[str]] = {"parana": [], "uruguay": [], "tributary": [], "plata": []}
+    grouped_cards: dict[str, list[str]] = {"iguazu": [], "parana": [], "uruguay": [], "tributary": [], "plata": []}
     upstream_states: dict[str, list[str]] = {"evac": [], "alert": [], "normal": [], "nodata": []}
 
     for cfg in UPSTREAM_STATIONS:
@@ -1149,6 +1157,11 @@ def build_html_page(
     <section class="card">
       <h2>🛰️ Río Paraná (bajada desde el norte)</h2>
       {"".join(grouped_cards["parana"])}
+    </section>
+
+    <section class="card">
+      <h2>🌲 Río Iguazú (cuenca alta)</h2>
+      {"".join(grouped_cards["iguazu"])}
     </section>
 
     <section class="card">

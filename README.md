@@ -11,6 +11,7 @@ Bot automático en Python (sin dependencias externas, solo librería estándar) 
   - Temperatura, viento actual, ráfagas y lluvia acumulada en 24 hs.
   - Detección de viento del cuadrante E/SE/S (`90°–200°`) con intensidad `≥ 25 km/h` o ráfagas `≥ 40 km/h` (fuerte si `≥ 35 / 50 km/h`).
 - **Contexto de cuenca (alerta temprana):**
+  - **Río Iguazú (cuenca alta):** Andresito (`8`), Puerto Iguazú (`9`).
   - **Río Paraná:** Santa Fe (`30`), Rosario (`34`), San Pedro (`38`), Ibicuy (`45`).
   - **Río Uruguay y Salto Grande:** Paso de los Libres (`72`), Monte Caseros (`74`), Embalse (`77`), Abajo (`78`), Concordia (`79`), Concepción del Uruguay (`81`), Gualeguaychú (`99`), Boca Gualeguaychú (`84`), Nueva Palmira (`3280` — dato horario).
   - **Afluente cercano:** Puerto Ruiz / Río Gualeguay (`46`).
