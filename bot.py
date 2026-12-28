@@ -1130,6 +1130,7 @@ def build_html_page(
       <h1>🌊 Alerta Río — Villa Paranacito</h1>
       <p>Actualizado: {escape(now_arg)} (ARG)</p>
       <div class="header-meta">
+        <span class="dev-badge">👁️ Visitas: <span id="visitCount">...</span></span>
         <button type="button" id="themeToggle" class="theme-btn">🌙 Modo oscuro</button>
         <span class="dev-badge">Desarrollado por Fabricio Agustín Sosa Leonetti</span>
       </div>
@@ -1190,7 +1191,6 @@ def build_html_page(
       Colores: 🔴 Alerta o Evacuación • 🟡 Precaución (subiendo) • 🟢 Normal.<br><br>
       <strong>© 2026 Fabricio Agustín Sosa Leonetti. Todos los derechos reservados.</strong><br>
       <span>Uso exclusivamente informativo. Ante emergencias hídricas, seguir siempre las indicaciones oficiales de Prefectura Naval Argentina y Defensa Civil. Prohibida la copia, reproducción o redistribución no autorizada de este sitio o su diseño. Consultas o sugerencias: escribir por privado.</span>
-      <div style="margin-top:10px;font-weight:600">👁️ Visitas: <span id="visitCount">...</span></div>
     </footer>
   </div>
   <script>
