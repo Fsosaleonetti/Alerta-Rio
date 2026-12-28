@@ -1028,7 +1028,7 @@ def build_html_page(
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none';">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src https://abacus.jasoncameron.dev; base-uri 'none'; form-action 'none';">
   <meta name="author" content="Fabricio Agustín Sosa Leonetti">
   <title>Alerta Río — Villa Paranacito</title>
   <style>
@@ -1190,6 +1190,7 @@ def build_html_page(
       Colores: 🔴 Alerta o Evacuación • 🟡 Precaución (subiendo) • 🟢 Normal.<br><br>
       <strong>© 2026 Fabricio Agustín Sosa Leonetti. Todos los derechos reservados.</strong><br>
       <span>Uso exclusivamente informativo. Ante emergencias hídricas, seguir siempre las indicaciones oficiales de Prefectura Naval Argentina y Defensa Civil. Prohibida la copia, reproducción o redistribución no autorizada de este sitio o su diseño. Consultas o sugerencias: escribir por privado.</span>
+      <div style="margin-top:10px;font-weight:600">👁️ Visitas: <span id="visitCount">...</span></div>
     </footer>
   </div>
   <script>
@@ -1211,6 +1212,17 @@ def build_html_page(
         sync();
       }});
       sync();
+
+      fetch("https://abacus.jasoncameron.dev/hit/fsosaleonetti-alerta-rio-v1/visitas")
+        .then(function(r) {{ return r.json(); }})
+        .then(function(d) {{
+          if (d && typeof d.value === "number") {{
+            document.getElementById("visitCount").textContent = String(50 + d.value);
+          }}
+        }})
+        .catch(function() {{
+          document.getElementById("visitCount").textContent = "51+";
+        }});
     }})();
   </script>
 </body>
