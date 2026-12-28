@@ -2,10 +2,19 @@ name: Alerta Río Villa Paranacito
 
 on:
   schedule:
-    # Cada 3 horas: reportes fijos a las 08:00 y 20:00 ARG (11:00 y 23:00 UTC)
+    # Cada 3 horas: actualiza la web en GitHub Pages siempre, envía reportes fijos a las 08:00 y 20:00 ARG
     # y chequeos silenciosos en el medio con cooldown de 6 hs para no repetir avisos urgentes.
     - cron: "0 2,5,8,11,14,17,20,23 * * *"
   workflow_dispatch: # Permite ejecutarlo manualmente desde GitHub en cualquier momento
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
 
 jobs:
   send-alert:
@@ -28,10 +37,30 @@ jobs:
           restore-keys: |
             alert-state-
 
-      - name: Consultar cuenca, clima y enviar alerta por Telegram
+      - name: Consultar cuenca, generar web y enviar alerta por Telegram
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           ALERT_STATE_FILE: .alert_state.json
+          OUTPUT_HTML_PATH: _site/index.html
         run: python bot.py
+
+      - name: Configurar GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Subir artefacto de GitHub Pages
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy-pages:
+    needs: send-alert
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Publicar en GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

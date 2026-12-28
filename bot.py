@@ -14,6 +14,8 @@ ARG_TZ = timezone(timedelta(hours=-3))
 INA_SERIES_BASE_URL = "https://alerta.ina.gob.ar/a5/obs/puntual/series"
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 STATE_FILE = Path(os.environ.get("ALERT_STATE_FILE", ".alert_state.json"))
+OUTPUT_HTML_PATH = os.environ.get("OUTPUT_HTML_PATH", "").strip()
+TELEGRAM_CHANNEL_URL = "https://t.me/Alertas_Villa_Paranacito"
 URGENT_COOLDOWN_HOURS = 6
 
 # Coordenadas de Villa Paranacito
@@ -267,54 +269,91 @@ def get_station_diff(obs: list[dict]) -> float | None:
     return val - prev_val
 
 
-def format_station_line(cfg: StationConfig, obs: list[dict]) -> tuple[str, str]:
-    """Formatea una estación en renglones limpios: primero estado/nombre/altura, abajo umbral y fecha."""
+def get_station_summary(cfg: StationConfig, obs: list[dict]) -> dict:
+    """Extrae los datos estructurados de una estación para Telegram y HTML."""
     if not obs:
-        return f"⚪ <b>{escape(cfg.name)}</b>: sin datos recientes", "nodata"
+        return {
+            "name": cfg.name,
+            "group": cfg.group,
+            "available": False,
+            "state": "nodata",
+            "color": "⚪",
+            "color_class": "nodata",
+            "arrow": "",
+            "val_str": "sin datos",
+            "diff_str": "",
+            "threshold_text": "",
+            "dt_str": "",
+        }
 
     latest = obs[-1]
     val = float(latest["valor"])
     diff = get_station_diff(obs)
 
-    # Flecha y variación
     if diff is not None and diff > 0.02:
         trend_arrow = "⬆️"
-        diff_str = f" (+{diff:.2f})"
+        diff_str = f"+{diff:.2f} m"
     elif diff is not None and diff < -0.02:
         trend_arrow = "⬇️"
-        diff_str = f" ({diff:.2f})"
+        diff_str = f"{diff:.2f} m"
     else:
         trend_arrow = "➡️"
-        diff_str = " (=)"
+        diff_str = "="
 
-    # Color según impacto para Villa Paranacito: rojo = malo, amarillo = precaución (sube), verde = bueno
     state = "normal"
-    threshold_line = ""
+    threshold_text = ""
     if cfg.evacuation is not None and val >= cfg.evacuation:
         color = "🔴"
+        color_class = "bad"
         state = "evac"
-        threshold_line = f"   <i>↳ 🚨 En evacuación (≥ {cfg.evacuation:.2f} m)</i>"
+        threshold_text = f"🚨 En evacuación (≥ {cfg.evacuation:.2f} m)"
     elif cfg.alert is not None and val >= cfg.alert:
         color = "🔴"
+        color_class = "bad"
         state = "alert"
-        threshold_line = f"   <i>↳ ⚠️ En alerta (≥ {cfg.alert:.2f} m)</i>"
+        threshold_text = f"⚠️ En alerta (≥ {cfg.alert:.2f} m)"
     elif diff is not None and diff > 0.02:
         color = "🟡"
+        color_class = "warn"
         if cfg.alert is not None:
-            threshold_line = f"   <i>↳ Alerta desde {cfg.alert:.2f} m</i>"
+            threshold_text = f"Alerta desde {cfg.alert:.2f} m"
     else:
         color = "🟢"
+        color_class = "good"
         if cfg.alert is not None:
-            threshold_line = f"   <i>↳ Alerta desde {cfg.alert:.2f} m</i>"
+            threshold_text = f"Alerta desde {cfg.alert:.2f} m"
 
-    dt_str = parse_iso_to_arg(latest["timestart"]).strftime("%d/%m %H:%M")
-    note = f" • {escape(cfg.note)}" if cfg.note else ""
+    dt_str = parse_iso_to_arg(latest["timestart"]).strftime("%d/%m %H:%M hs")
+    if cfg.note:
+        dt_str = f"{dt_str} • {cfg.note}"
 
-    lines = [f"{color}{trend_arrow} <b>{escape(cfg.name)}</b>: <code>{val:.2f} m</code>{diff_str}"]
-    if threshold_line:
-        lines.append(threshold_line)
-    lines.append(f"   <i>↳ {dt_str} hs{note}</i>")
-    return "\n".join(lines), state
+    return {
+        "name": cfg.name,
+        "group": cfg.group,
+        "available": True,
+        "state": state,
+        "color": color,
+        "color_class": color_class,
+        "arrow": trend_arrow,
+        "val_str": f"{val:.2f} m",
+        "diff_str": diff_str,
+        "threshold_text": threshold_text,
+        "dt_str": dt_str,
+    }
+
+
+def format_station_line(cfg: StationConfig, obs: list[dict]) -> tuple[str, str]:
+    """Formatea una estación en renglones limpios: primero estado/nombre/altura, abajo umbral y fecha."""
+    info = get_station_summary(cfg, obs)
+    if not info["available"]:
+        return f"⚪ <b>{escape(cfg.name)}</b>: sin datos recientes", "nodata"
+
+    diff_paren = f" ({info['diff_str'].replace(' m', '')})"
+    lines = [f"{info['color']}{info['arrow']} <b>{escape(info['name'])}</b>: <code>{info['val_str']}</code>{diff_paren}"]
+    if info["threshold_text"]:
+        lines.append(f"   <i>↳ {escape(info['threshold_text'])}</i>")
+    lines.append(f"   <i>↳ {escape(info['dt_str'])}</i>")
+    return "\n".join(lines), info["state"]
 
 
 def estimate_surge_risk(
@@ -636,9 +675,238 @@ def parse_chat_ids(raw: str) -> list[str]:
     return [cid.strip() for cid in raw.split(",") if cid.strip()]
 
 
+def build_html_page(
+    main_obs: list[dict],
+    all_obs: dict[int, list[dict]],
+    wx: dict,
+) -> str:
+    """Genera una página web liviana y fácil de leer desde el celular para GitHub Pages."""
+    now_arg = datetime.now(ARG_TZ).strftime("%d/%m/%Y %H:%M hs")
+
+    if main_obs:
+        latest = main_obs[-1]
+        previous = main_obs[-2] if len(main_obs) >= 2 else None
+        current_val = float(latest["valor"])
+        prev_val = float(previous["valor"]) if previous else None
+        main_diff = (current_val - prev_val) if prev_val is not None else None
+        latest_dt_str = parse_iso_to_arg(latest["timestart"]).strftime("%d/%m/%Y %H:%M hs")
+
+        if current_val >= EVACUATION_LEVEL:
+            status_class, status_text = "bad", f"🚨 EVACUACIÓN (≥ {EVACUATION_LEVEL:.2f} m)"
+        elif current_val >= ALERT_LEVEL:
+            status_class, status_text = "warn", f"⚠️ ALERTA (desde {ALERT_LEVEL:.2f} m)"
+        elif current_val <= LOW_WATER_LEVEL:
+            status_class, status_text = "info", f"⬇️ AGUAS BAJAS (≤ {LOW_WATER_LEVEL:.2f} m)"
+        else:
+            status_class, status_text = "good", f"🟢 NORMAL (alerta desde {ALERT_LEVEL:.2f} m)"
+
+        if main_diff is None:
+            trend_text = "Sin dato previo"
+        elif main_diff > 0.005:
+            trend_text = f"⬆️ CRECE (+{main_diff:.2f} m)"
+        elif main_diff < -0.005:
+            trend_text = f"⬇️ BAJA ({main_diff:.2f} m)"
+        else:
+            trend_text = "➡️ ESTABLE"
+
+        pct = max(0, min(100, round((current_val / 3.0) * 100)))
+        history_html = "".join(
+            f'<div class="chip"><span>{parse_iso_to_arg(o["timestart"]).strftime("%d/%m")}</span>'
+            f'<strong>{float(o["valor"]):.2f} m</strong></div>'
+            for o in main_obs[-4:]
+        )
+    else:
+        current_val = 0.0
+        main_diff = None
+        latest_dt_str = "Sin datos recientes"
+        status_class, status_text = "nodata", "Sin datos del INA"
+        trend_text = "—"
+        pct = 0
+        history_html = '<div class="muted">Sin registros recientes</div>'
+
+    grouped_cards: dict[str, list[str]] = {"parana": [], "uruguay": [], "tributary": [], "plata": []}
+    upstream_states: dict[str, list[str]] = {"evac": [], "alert": [], "normal": [], "nodata": []}
+
+    for cfg in UPSTREAM_STATIONS:
+        info = get_station_summary(cfg, all_obs.get(cfg.series_id, []))
+        upstream_states[info["state"]].append(cfg.name)
+        sub_threshold = f'<div class="sub">{escape(info["threshold_text"])}</div>' if info["threshold_text"] else ""
+        sub_dt = f'<div class="sub muted">{escape(info["dt_str"])}</div>' if info["dt_str"] else ""
+        diff_badge = f'<span class="diff">{escape(info["diff_str"])}</span>' if info["diff_str"] else ""
+        card_html = (
+            f'<div class="station {info["color_class"]}">'
+            f'  <div class="station-top">'
+            f'    <span class="station-name">{info["color"]}{info["arrow"]} {escape(info["name"])}</span>'
+            f'    <span class="station-val">{escape(info["val_str"])} {diff_badge}</span>'
+            f'  </div>'
+            f'  {sub_threshold}'
+            f'  {sub_dt}'
+            f'</div>'
+        )
+        grouped_cards[cfg.group].append(card_html)
+
+    risk_badge, risk_detail = estimate_surge_risk(current_val, main_diff, all_obs, upstream_states, wx)
+    summary = build_plain_summary(current_val, main_diff, upstream_states, wx) if main_obs else "Sin datos oficiales del INA en este momento."
+
+    if wx.get("available"):
+        if wx["sudestada_risk"]:
+            se_html = '<span class="pill bad">⚠️ Con riesgo de sudestada hoy (viento SE/S)</span>'
+        elif wx["sudestada_72h"]:
+            se_html = '<span class="pill warn">🟡 Posible viento SE/S en 48–72 hs</span>'
+        else:
+            se_html = '<span class="pill good">🟢 Sin sudestada prevista (3 días)</span>'
+
+        weather_html = (
+            f'<div class="wx-grid">'
+            f'  <div><span class="label">Ahora</span><strong>{wx["temp"]:.0f}°C</strong> • Viento {escape(wx["wind_dir"])} {wx["wind_speed"]:.0f} km/h (ráf. {wx["wind_gusts"]:.0f})</div>'
+            f'  <div><span class="label">Lluvia 24 hs</span><strong>{wx["rain_24h"]:.1f} mm</strong> (prob. {wx["prob_24h"]}%)</div>'
+            f'  <div><span class="label">Próximos 3 días</span><strong>{wx["rain_72h"]:.1f} mm</strong> (prob. {wx["prob_72h"]}%)</div>'
+            f'</div>'
+            f'<div style="margin-top:10px">{se_html}</div>'
+        )
+    else:
+        weather_html = '<p class="muted">Sin datos meteorológicos disponibles en este momento.</p>'
+
+    return f"""<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Alerta Río — Villa Paranacito</title>
+  <style>
+    :root {{
+      --bg: #0f172a; --card: #1e293b; --text: #f1f5f9; --muted: #94a3b8;
+      --border: #334155; --good: #22c55e; --warn: #f59e0b; --bad: #ef4444; --accent: #38bdf8;
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg); color: var(--text); line-height: 1.45; padding: 16px;
+    }}
+    .wrap {{ max-width: 680px; margin: 0 auto; }}
+    header {{ text-align: center; margin-bottom: 16px; }}
+    header h1 {{ margin: 0; font-size: 1.4rem; }}
+    header p {{ margin: 4px 0 0; color: var(--muted); font-size: 0.9rem; }}
+    .card {{
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 14px; padding: 16px; margin-bottom: 14px;
+    }}
+    .hero-val {{ font-size: 2.6rem; font-weight: 800; letter-spacing: -1px; margin: 4px 0; }}
+    .pill {{
+      display: inline-block; padding: 4px 10px; border-radius: 999px;
+      font-weight: 600; font-size: 0.88rem; background: #334155;
+    }}
+    .pill.good {{ background: rgba(34,197,94,.18); color: #86efac; }}
+    .pill.warn {{ background: rgba(245,158,11,.2); color: #fcd34d; }}
+    .pill.bad {{ background: rgba(239,68,68,.22); color: #fca5a5; }}
+    .pill.info {{ background: rgba(56,189,248,.2); color: #7dd3fc; }}
+    .bar {{ height: 10px; background: #0f172a; border-radius: 999px; overflow: hidden; margin: 12px 0 6px; }}
+    .bar-fill {{ height: 100%; background: linear-gradient(90deg, var(--good), var(--warn) 76%, var(--bad) 87%); }}
+    .bar-labels {{ display: flex; justify-content: space-between; font-size: 0.78rem; color: var(--muted); }}
+    .summary {{ margin: 12px 0 0; font-size: 0.96rem; }}
+    .chips {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 10px; }}
+    .chip {{ background: #0f172a; border-radius: 10px; padding: 8px; text-align: center; }}
+    .chip span {{ display: block; font-size: 0.75rem; color: var(--muted); }}
+    .chip strong {{ font-size: 0.98rem; }}
+    h2 {{ margin: 0 0 10px; font-size: 1.05rem; color: var(--accent); }}
+    .station {{
+      padding: 10px 12px; border-radius: 10px; background: #0f172a;
+      border-left: 4px solid var(--border); margin-bottom: 8px;
+    }}
+    .station.good {{ border-left-color: var(--good); }}
+    .station.warn {{ border-left-color: var(--warn); }}
+    .station.bad {{ border-left-color: var(--bad); }}
+    .station-top {{ display: flex; justify-content: space-between; align-items: baseline; gap: 8px; flex-wrap: wrap; }}
+    .station-name {{ font-weight: 700; font-size: 0.96rem; }}
+    .station-val {{ font-family: ui-monospace, SFMono-Regular, monospace; font-weight: 700; font-size: 0.98rem; }}
+    .diff {{ font-weight: 500; color: var(--muted); font-size: 0.85rem; }}
+    .sub {{ font-size: 0.83rem; margin-top: 2px; padding-left: 4px; }}
+    .muted {{ color: var(--muted); }}
+    .wx-grid {{ display: grid; gap: 6px; font-size: 0.93rem; }}
+    .label {{ color: var(--muted); margin-right: 6px; }}
+    .cta {{
+      display: block; text-align: center; text-decoration: none; font-weight: 700;
+      background: #0284c7; color: #fff; padding: 12px 16px; border-radius: 12px; margin-top: 8px;
+    }}
+    footer {{ text-align: center; color: var(--muted); font-size: 0.8rem; margin: 16px 0 8px; }}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>🌊 Alerta Río — Villa Paranacito</h1>
+      <p>Actualizado: {escape(now_arg)} (ARG)</p>
+    </header>
+
+    <section class="card">
+      <div class="pill {status_class}">{escape(status_text)}</div>
+      <div class="hero-val">{current_val:.2f} m</div>
+      <div><strong>{escape(trend_text)}</strong> • <span class="muted">Dato oficial: {escape(latest_dt_str)}</span></div>
+      <div class="bar"><div class="bar-fill" style="width:{pct}%"></div></div>
+      <div class="bar-labels"><span>0 m</span><span>Alerta 2,30 m</span><span>Evac. 2,60 m</span></div>
+      <div style="margin-top:12px">
+        <strong>🧭 Riesgo de repunte (24–72 hs):</strong> {risk_badge}
+        <div class="sub muted">{escape(risk_detail)}</div>
+      </div>
+      <p class="summary">{escape(summary)}</p>
+      <div class="chips">{history_html}</div>
+    </section>
+
+    <section class="card">
+      <h2>🌬️ Clima y Sudestada (Villa Paranacito)</h2>
+      {weather_html}
+    </section>
+
+    <section class="card">
+      <h2>🛰️ Río Paraná (bajada desde el norte)</h2>
+      {"".join(grouped_cards["parana"])}
+    </section>
+
+    <section class="card">
+      <h2>🏞️ Río Uruguay y Represa Salto Grande</h2>
+      {"".join(grouped_cards["uruguay"])}
+    </section>
+
+    <section class="card">
+      <h2>🌿 Afluente cercano (Río Gualeguay)</h2>
+      {"".join(grouped_cards["tributary"])}
+    </section>
+
+    <section class="card">
+      <h2>🌊 Desembocadura / Río de la Plata (en vivo)</h2>
+      {"".join(grouped_cards["plata"])}
+    </section>
+
+    <section class="card" style="text-align:center">
+      <div><strong>¿Querés recibir las alertas automáticas en tu celular?</strong></div>
+      <div class="muted" style="font-size:0.88rem;margin:4px 0 8px">Canal gratuito y de solo lectura en Telegram (08:00 y 20:00 hs + avisos urgentes).</div>
+      <a class="cta" href="{TELEGRAM_CHANNEL_URL}" target="_blank" rel="noopener">📲 Unirse al canal @Alertas_Villa_Paranacito</a>
+    </section>
+
+    <footer>
+      Fuente: Instituto Nacional del Agua (INA) / Prefectura Naval Argentina / Open-Meteo.<br>
+      Colores: 🔴 Alerta o Evacuación • 🟡 Precaución (subiendo) • 🟢 Normal.
+    </footer>
+  </div>
+</body>
+</html>
+"""
+
+
+def write_html_output(path_str: str, html_content: str) -> None:
+    """Guarda el HTML generado creando el directorio destino si no existe."""
+    out_path = Path(path_str)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(html_content, encoding="utf-8")
+    print(f"Página web actualizada en {out_path}.")
+
+
 def main() -> int:
     main_obs, all_obs = fetch_all_stations()
     wx = analyze_weather(fetch_weather())
+
+    if OUTPUT_HTML_PATH:
+        write_html_output(OUTPUT_HTML_PATH, build_html_page(main_obs, all_obs, wx))
 
     force = "--force" in sys.argv or "--dry-run" in sys.argv
     send_now, reason, is_urgent = should_send_now(main_obs, all_obs, wx, force=force)
