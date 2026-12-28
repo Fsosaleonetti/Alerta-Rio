@@ -921,18 +921,37 @@ def build_html_page(
   <title>Alerta Río — Villa Paranacito</title>
   <style>
     :root {{
-      --bg: #0f172a; --card: #1e293b; --text: #f1f5f9; --muted: #94a3b8;
+      --bg: #f1f5f9; --card: #ffffff; --surface: #f8fafc; --text: #0f172a; --muted: #475569;
+      --border: #cbd5e1; --good: #16a34a; --warn: #d97706; --bad: #dc2626; --accent: #0369a1;
+      --pill-bg: #e2e8f0;
+      --good-bg: #dcfce7; --good-fg: #166534;
+      --warn-bg: #fef3c7; --warn-fg: #92400e;
+      --bad-bg: #fee2e2; --bad-fg: #991b1b;
+      --info-bg: #e0f2fe; --info-fg: #075985;
+    }}
+    [data-theme="dark"] {{
+      --bg: #0f172a; --card: #1e293b; --surface: #0f172a; --text: #f1f5f9; --muted: #94a3b8;
       --border: #334155; --good: #22c55e; --warn: #f59e0b; --bad: #ef4444; --accent: #38bdf8;
+      --pill-bg: #334155;
+      --good-bg: rgba(34,197,94,.18); --good-fg: #86efac;
+      --warn-bg: rgba(245,158,11,.2); --warn-fg: #fcd34d;
+      --bad-bg: rgba(239,68,68,.22); --bad-fg: #fca5a5;
+      --info-bg: rgba(56,189,248,.2); --info-fg: #7dd3fc;
     }}
     * {{ box-sizing: border-box; }}
     body {{
       margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
       background: var(--bg); color: var(--text); line-height: 1.45; padding: 16px;
+      transition: background .2s, color .2s;
     }}
     .wrap {{ max-width: 680px; margin: 0 auto; }}
     header {{ text-align: center; margin-bottom: 16px; }}
     header h1 {{ margin: 0; font-size: 1.4rem; }}
     header p {{ margin: 4px 0 0; color: var(--muted); font-size: 0.9rem; }}
+    .theme-btn {{
+      margin-top: 10px; border: 1px solid var(--border); background: var(--card); color: var(--text);
+      padding: 6px 12px; border-radius: 999px; font-size: 0.84rem; font-weight: 600; cursor: pointer;
+    }}
     .card {{
       background: var(--card); border: 1px solid var(--border);
       border-radius: 14px; padding: 16px; margin-bottom: 14px;
@@ -940,24 +959,24 @@ def build_html_page(
     .hero-val {{ font-size: 2.6rem; font-weight: 800; letter-spacing: -1px; margin: 4px 0; }}
     .pill {{
       display: inline-block; padding: 4px 10px; border-radius: 999px;
-      font-weight: 600; font-size: 0.88rem; background: #334155;
+      font-weight: 600; font-size: 0.88rem; background: var(--pill-bg);
     }}
-    .pill.good {{ background: rgba(34,197,94,.18); color: #86efac; }}
-    .pill.warn {{ background: rgba(245,158,11,.2); color: #fcd34d; }}
-    .pill.bad {{ background: rgba(239,68,68,.22); color: #fca5a5; }}
-    .pill.info {{ background: rgba(56,189,248,.2); color: #7dd3fc; }}
-    .bar {{ height: 10px; background: #0f172a; border-radius: 999px; overflow: hidden; margin: 12px 0 6px; }}
+    .pill.good {{ background: var(--good-bg); color: var(--good-fg); }}
+    .pill.warn {{ background: var(--warn-bg); color: var(--warn-fg); }}
+    .pill.bad {{ background: var(--bad-bg); color: var(--bad-fg); }}
+    .pill.info {{ background: var(--info-bg); color: var(--info-fg); }}
+    .bar {{ height: 10px; background: var(--surface); border: 1px solid var(--border); border-radius: 999px; overflow: hidden; margin: 12px 0 6px; }}
     .bar-fill {{ height: 100%; background: linear-gradient(90deg, var(--good), var(--warn) 76%, var(--bad) 87%); }}
     .bar-labels {{ display: flex; justify-content: space-between; font-size: 0.78rem; color: var(--muted); }}
     .summary {{ margin: 12px 0 0; font-size: 0.96rem; }}
     .chips {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 10px; }}
-    .chip {{ background: #0f172a; border-radius: 10px; padding: 8px; text-align: center; }}
+    .chip {{ background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 8px; text-align: center; }}
     .chip span {{ display: block; font-size: 0.75rem; color: var(--muted); }}
     .chip strong {{ font-size: 0.98rem; }}
     h2 {{ margin: 0 0 10px; font-size: 1.05rem; color: var(--accent); }}
     .station {{
-      padding: 10px 12px; border-radius: 10px; background: #0f172a;
-      border-left: 4px solid var(--border); margin-bottom: 8px;
+      padding: 10px 12px; border-radius: 10px; background: var(--surface);
+      border: 1px solid var(--border); border-left: 4px solid var(--border); margin-bottom: 8px;
     }}
     .station.good {{ border-left-color: var(--good); }}
     .station.warn {{ border-left-color: var(--warn); }}
@@ -976,12 +995,20 @@ def build_html_page(
     }}
     footer {{ text-align: center; color: var(--muted); font-size: 0.8rem; margin: 16px 0 8px; }}
   </style>
+  <script>
+    (function() {{
+      if (localStorage.getItem("theme") === "dark") {{
+        document.documentElement.setAttribute("data-theme", "dark");
+      }}
+    }})();
+  </script>
 </head>
 <body>
   <div class="wrap">
     <header>
       <h1>🌊 Alerta Río — Villa Paranacito</h1>
       <p>Actualizado: {escape(now_arg)} (ARG)</p>
+      <button type="button" id="themeToggle" class="theme-btn">🌙 Modo oscuro</button>
     </header>
 
     <section class="card">
@@ -1030,10 +1057,31 @@ def build_html_page(
     </section>
 
     <footer>
-      Fuente: Instituto Nacional del Agua (INA) / Prefectura Naval Argentina / Open-Meteo.<br>
+      Fuente: Prefectura Naval Argentina (en vivo) / Instituto Nacional del Agua (INA) / Open-Meteo.<br>
       Colores: 🔴 Alerta o Evacuación • 🟡 Precaución (subiendo) • 🟢 Normal.
     </footer>
   </div>
+  <script>
+    (function() {{
+      var btn = document.getElementById("themeToggle");
+      function sync() {{
+        var dark = document.documentElement.getAttribute("data-theme") === "dark";
+        btn.textContent = dark ? "☀️ Modo claro" : "🌙 Modo oscuro";
+      }}
+      btn.addEventListener("click", function() {{
+        var dark = document.documentElement.getAttribute("data-theme") === "dark";
+        if (dark) {{
+          document.documentElement.removeAttribute("data-theme");
+          localStorage.setItem("theme", "light");
+        }} else {{
+          document.documentElement.setAttribute("data-theme", "dark");
+          localStorage.setItem("theme", "dark");
+        }}
+        sync();
+      }});
+      sync();
+    }})();
+  </script>
 </body>
 </html>
 """
