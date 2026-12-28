@@ -2,9 +2,10 @@ name: Alerta Río Villa Paranacito
 
 on:
   schedule:
-    # 08:00 y 20:00 hora Argentina (UTC-3) = 11:00 y 23:00 UTC
-    - cron: "0 11,23 * * *"
-  workflow_dispatch: # Permite ejecutarlo manualmente desde GitHub
+    # Cada 3 horas: reportes fijos a las 08:00 y 20:00 ARG (11:00 y 23:00 UTC)
+    # y chequeos silenciosos en el medio que solo avisan si hay crecida rápida o sudestada fuerte.
+    - cron: "0 2,5,8,11,14,17,20,23 * * *"
+  workflow_dispatch: # Permite ejecutarlo manualmente desde GitHub en cualquier momento
 
 jobs:
   send-alert:
@@ -19,8 +20,9 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Consultar altura del río y enviar alerta por Telegram
+      - name: Consultar cuenca, clima y enviar alerta por Telegram
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
         run: python bot.py
