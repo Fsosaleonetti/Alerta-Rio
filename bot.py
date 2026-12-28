@@ -17,6 +17,9 @@ PNA_ALTURAS_URL = os.environ.get(
     "PNA_ALTURAS_URL",
     "https://contenidosweb.prefecturanaval.gob.ar/alturas/",
 ).strip()
+SIGA_INTA_URL = "https://siga.inta.gob.ar/qn3aB2PxJG3KUa2m.php?param_type=datohorario&param_value=694"
+HIDRAULICA_RAIN_URL = "https://www.hidraulica.gob.ar/redpluv/ajax.get.precipitaciones.json.php"
+HIDRAULICA_STATION_CODES = ("163", "183", "160", "161", "162")
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 STATE_FILE = Path(os.environ.get("ALERT_STATE_FILE", ".alert_state.json"))
 OUTPUT_HTML_PATH = os.environ.get("OUTPUT_HTML_PATH", "").strip()
@@ -238,6 +241,57 @@ def fetch_all_stations() -> tuple[list[dict], dict[int, list[dict]]]:
         results[sid] = merge_observations(results.get(sid, []), pna_live.get(sid, []))
 
     return results.get(MAIN_STATION_ID, []), results
+
+
+def fetch_siga_inta() -> dict | None:
+    """Consulta la estación automática SIGA INTA en Villa Paranacito (id 694, Cerro / Coop. Delta)."""
+    try:
+        rows = http_get_json(SIGA_INTA_URL, timeout=12)
+        if not isinstance(rows, list) or not rows:
+            return None
+        latest = rows[-1]
+        rain_today = sum(float(r.get("precipitacion") or 0.0) for r in rows)
+        raw_fecha = str(latest.get("fecha", ""))
+        m = re.search(r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})", raw_fecha)
+        time_label = f"{m.group(3)}/{m.group(2)} {m.group(4)}:{m.group(5)} hs" if m else raw_fecha
+        return {
+            "available": True,
+            "temp": float(latest["temperatura"]) if latest.get("temperatura") is not None else None,
+            "humidity": float(latest["humedad"]) if latest.get("humedad") is not None else None,
+            "rain_today": rain_today,
+            "time_label": time_label,
+        }
+    except (urllib.error.URLError, TimeoutError, ValueError, KeyError, json.JSONDecodeError) as exc:
+        print(f"Aviso: no se pudo leer SIGA INTA (694): {exc}", file=sys.stderr)
+        return None
+
+
+def fetch_hidraulica_rain() -> dict | None:
+    """Consulta la Red Pluviométrica de Hidráulica de Entre Ríos para Islas del Ibicuy."""
+    try:
+        data = http_get_json(HIDRAULICA_RAIN_URL, timeout=12)
+        if not isinstance(data, dict):
+            return None
+        stations = []
+        for code in HIDRAULICA_STATION_CODES:
+            item = data.get(code)
+            if not isinstance(item, dict):
+                continue
+            try:
+                mm = float(str(item.get("lluvia", "0")).replace(",", "."))
+            except ValueError:
+                mm = 0.0
+            stations.append({"name": str(item.get("nombre", code)), "mm": mm})
+        if not stations:
+            return None
+        return {
+            "available": True,
+            "stations": stations,
+            "max_mm": max(s["mm"] for s in stations),
+        }
+    except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
+        print(f"Aviso: no se pudo leer Hidráulica Entre Ríos: {exc}", file=sys.stderr)
+        return None
 
 
 def fetch_weather() -> dict | None:
@@ -697,10 +751,22 @@ def should_send_now(
     return True, f"alerta urgente: {urgent_reason}", True, None
 
 
+def format_hidraulica_summary(hid: dict | None) -> str:
+    """Resume las lluvias registradas hoy en la red de Hidráulica (Islas del Ibicuy)."""
+    if not hid or not hid.get("available"):
+        return ""
+    wet = [s for s in hid["stations"] if s["mm"] > 0]
+    if not wet:
+        return "0 mm en Islas del Ibicuy (Prefectura, Puesto Caminero, Holt Ibicuy, Brazo Largo, Mazaruca)"
+    return ", ".join(f"{s['name']}: {s['mm']:.1f} mm" for s in wet)
+
+
 def build_message(
     main_obs: list[dict],
     all_obs: dict[int, list[dict]],
     wx: dict,
+    siga: dict | None = None,
+    hid: dict | None = None,
     reason: str = "",
 ) -> str:
     """Arma el mensaje completo formateado en HTML para Telegram."""
@@ -752,10 +818,20 @@ def build_message(
             "🌬️ <b>Clima y Sudestada (Villa Paranacito)</b>",
             f"  • Ahora: <b>{wx['temp']:.0f}°C</b> | Viento <b>{wx['wind_dir']} {wx['wind_speed']:.0f} km/h</b> (ráfagas {wx['wind_gusts']:.0f} km/h)",
             f"  • {se_note}",
-            f"  • 🌧️ Lluvia 24 hs: {rain_24} | Próximos 3 días: {rain_72}",
+            f"  • 🌧️ Pronóstico lluvia 24 hs: {rain_24} | Próximos 3 días: {rain_72}",
         ]
     else:
         weather_block = ["🌬️ <b>Clima:</b> sin datos meteorológicos disponibles en este momento."]
+
+    if siga and siga.get("available"):
+        t_txt = f"{siga['temp']:.1f}°C" if siga["temp"] is not None else "—"
+        h_txt = f"{siga['humidity']:.0f}%" if siga["humidity"] is not None else "—"
+        weather_block.append(
+            f"  • 📡 Estación INTA (Cerro): <b>{t_txt}</b> | Humedad <b>{h_txt}</b> | Lluvia hoy: <b>{siga['rain_today']:.1f} mm</b> <i>({escape(siga['time_label'])})</i>"
+        )
+    hid_txt = format_hidraulica_summary(hid)
+    if hid_txt:
+        weather_block.append(f"  • 💧 Hidráulica Entre Ríos (hoy): {escape(hid_txt)}")
 
     now_arg = datetime.now(ARG_TZ).strftime("%d/%m/%Y %H:%M")
     header_extra = f"\n⚡ <i>Aviso anticipado ({escape(reason)})</i>" if "urgente" in reason else ""
@@ -787,7 +863,7 @@ def build_message(
         "🌊 <b>Desembocadura / Río de la Plata (en vivo):</b>",
         *grouped_lines["plata"],
         "",
-        f"<i>Reporte automático: {now_arg} hs (ARG) • Fuente: INA / Prefectura / Open-Meteo</i>",
+        f"<i>Reporte automático: {now_arg} hs (ARG) • Fuentes: Prefectura / INA / INTA SIGA / Hidráulica ER / Open-Meteo\nDesarrollado por Fabricio Sosa Leonetti — Consultas o sugerencias por privado.</i>",
     ]
     return "\n".join(lines)
 
@@ -825,6 +901,8 @@ def build_html_page(
     main_obs: list[dict],
     all_obs: dict[int, list[dict]],
     wx: dict,
+    siga: dict | None = None,
+    hid: dict | None = None,
 ) -> str:
     """Genera una página web liviana y fácil de leer desde el celular para GitHub Pages."""
     now_arg = datetime.now(ARG_TZ).strftime("%d/%m/%Y %H:%M hs")
@@ -905,13 +983,36 @@ def build_html_page(
         weather_html = (
             f'<div class="wx-grid">'
             f'  <div><span class="label">Ahora</span><strong>{wx["temp"]:.0f}°C</strong> • Viento {escape(wx["wind_dir"])} {wx["wind_speed"]:.0f} km/h (ráf. {wx["wind_gusts"]:.0f})</div>'
-            f'  <div><span class="label">Lluvia 24 hs</span><strong>{wx["rain_24h"]:.1f} mm</strong> (prob. {wx["prob_24h"]}%)</div>'
+            f'  <div><span class="label">Pronóstico lluvia 24 hs</span><strong>{wx["rain_24h"]:.1f} mm</strong> (prob. {wx["prob_24h"]}%)</div>'
             f'  <div><span class="label">Próximos 3 días</span><strong>{wx["rain_72h"]:.1f} mm</strong> (prob. {wx["prob_72h"]}%)</div>'
             f'</div>'
             f'<div style="margin-top:10px">{se_html}</div>'
         )
     else:
         weather_html = '<p class="muted">Sin datos meteorológicos disponibles en este momento.</p>'
+
+    local_sensors = []
+    if siga and siga.get("available"):
+        t_txt = f"{siga['temp']:.1f}°C" if siga["temp"] is not None else "—"
+        h_txt = f"{siga['humidity']:.0f}%" if siga["humidity"] is not None else "—"
+        local_sensors.append(
+            f'<div class="station good">'
+            f'  <div class="station-top"><span class="station-name">📡 Estación Automática INTA (Cerro)</span>'
+            f'  <span class="station-val">{escape(t_txt)} • {escape(h_txt)} HR</span></div>'
+            f'  <div class="sub">Lluvia caída hoy: <strong>{siga["rain_today"]:.1f} mm</strong></div>'
+            f'  <div class="sub muted">Coop. Agrícola Productores del Delta • {escape(siga["time_label"])}</div>'
+            f'</div>'
+        )
+    hid_txt = format_hidraulica_summary(hid)
+    if hid_txt:
+        local_sensors.append(
+            f'<div class="station">'
+            f'  <div class="station-top"><span class="station-name">💧 Red Pluviométrica (Hidráulica Entre Ríos)</span></div>'
+            f'  <div class="sub">{escape(hid_txt)}</div>'
+            f'</div>'
+        )
+    if local_sensors:
+        weather_html += '<div style="margin-top:12px">' + "".join(local_sensors) + "</div>"
 
     return f"""<!DOCTYPE html>
 <html lang="es">
@@ -1057,8 +1158,9 @@ def build_html_page(
     </section>
 
     <footer>
-      Fuente: Prefectura Naval Argentina (en vivo) / Instituto Nacional del Agua (INA) / Open-Meteo.<br>
-      Colores: 🔴 Alerta o Evacuación • 🟡 Precaución (subiendo) • 🟢 Normal.
+      Fuentes oficiales: Prefectura Naval Argentina (en vivo) • Instituto Nacional del Agua (INA) • INTA SIGA (Estación Cerro) • Hidráulica de Entre Ríos • Open-Meteo.<br>
+      Colores: 🔴 Alerta o Evacuación • 🟡 Precaución (subiendo) • 🟢 Normal.<br><br>
+      <strong>Desarrollado por Fabricio Sosa Leonetti</strong> — Ante cualquier consulta o sugerencia podés escribirme por privado.
     </footer>
   </div>
   <script>
@@ -1098,14 +1200,16 @@ def write_html_output(path_str: str, html_content: str) -> None:
 def main() -> int:
     main_obs, all_obs = fetch_all_stations()
     wx = analyze_weather(fetch_weather())
+    siga = fetch_siga_inta()
+    hid = fetch_hidraulica_rain()
 
     if OUTPUT_HTML_PATH:
-        write_html_output(OUTPUT_HTML_PATH, build_html_page(main_obs, all_obs, wx))
+        write_html_output(OUTPUT_HTML_PATH, build_html_page(main_obs, all_obs, wx, siga=siga, hid=hid))
 
     state = load_alert_state()
     force = "--force" in sys.argv or "--dry-run" in sys.argv
     send_now, reason, is_urgent, daily_slot = should_send_now(main_obs, all_obs, wx, force=force, state=state)
-    message = build_message(main_obs, all_obs, wx, reason=reason)
+    message = build_message(main_obs, all_obs, wx, siga=siga, hid=hid, reason=reason)
 
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     chat_ids = parse_chat_ids(os.environ.get("TELEGRAM_CHAT_ID", ""))
