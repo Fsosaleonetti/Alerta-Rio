@@ -863,7 +863,7 @@ def build_message(
         "🌊 <b>Desembocadura / Río de la Plata (en vivo):</b>",
         *grouped_lines["plata"],
         "",
-        f"<i>Reporte automático: {now_arg} hs (ARG) • Fuentes: Prefectura / INA / INTA SIGA / Hidráulica ER / Open-Meteo\nDesarrollado por Fabricio Sosa Leonetti — Consultas o sugerencias por privado.</i>",
+        f"<i>Reporte automático: {now_arg} hs (ARG) • Fuentes: Prefectura / INA / INTA SIGA / Hidráulica ER / Open-Meteo\n© 2026 Fabricio Agustín Sosa Leonetti — Consultas o sugerencias por privado.</i>",
     ]
     return "\n".join(lines)
 
@@ -1019,6 +1019,9 @@ def build_html_page(
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none';">
+  <meta name="author" content="Fabricio Agustín Sosa Leonetti">
   <title>Alerta Río — Villa Paranacito</title>
   <style>
     :root {{
@@ -1049,8 +1052,17 @@ def build_html_page(
     header {{ text-align: center; margin-bottom: 16px; }}
     header h1 {{ margin: 0; font-size: 1.4rem; }}
     header p {{ margin: 4px 0 0; color: var(--muted); font-size: 0.9rem; }}
+    .header-meta {{
+      margin-top: 10px; display: flex; align-items: center; justify-content: center;
+      gap: 10px; flex-wrap: wrap;
+    }}
+    .dev-badge {{
+      font-size: 0.84rem; font-weight: 600; color: var(--muted);
+      background: var(--card); border: 1px solid var(--border);
+      padding: 6px 12px; border-radius: 999px;
+    }}
     .theme-btn {{
-      margin-top: 10px; border: 1px solid var(--border); background: var(--card); color: var(--text);
+      border: 1px solid var(--border); background: var(--card); color: var(--text);
       padding: 6px 12px; border-radius: 999px; font-size: 0.84rem; font-weight: 600; cursor: pointer;
     }}
     .card {{
@@ -1109,7 +1121,10 @@ def build_html_page(
     <header>
       <h1>🌊 Alerta Río — Villa Paranacito</h1>
       <p>Actualizado: {escape(now_arg)} (ARG)</p>
-      <button type="button" id="themeToggle" class="theme-btn">🌙 Modo oscuro</button>
+      <div class="header-meta">
+        <button type="button" id="themeToggle" class="theme-btn">🌙 Modo oscuro</button>
+        <span class="dev-badge">Desarrollado por Fabricio Agustín Sosa Leonetti</span>
+      </div>
     </header>
 
     <section class="card">
@@ -1160,7 +1175,8 @@ def build_html_page(
     <footer>
       Fuentes oficiales: Prefectura Naval Argentina (en vivo) • Instituto Nacional del Agua (INA) • INTA SIGA (Estación Cerro) • Hidráulica de Entre Ríos • Open-Meteo.<br>
       Colores: 🔴 Alerta o Evacuación • 🟡 Precaución (subiendo) • 🟢 Normal.<br><br>
-      <strong>Desarrollado por Fabricio Sosa Leonetti</strong> — Ante cualquier consulta o sugerencia podés escribirme por privado.
+      <strong>© 2026 Fabricio Agustín Sosa Leonetti. Todos los derechos reservados.</strong><br>
+      <span>Uso exclusivamente informativo. Ante emergencias hídricas, seguir siempre las indicaciones oficiales de Prefectura Naval Argentina y Defensa Civil. Prohibida la copia, reproducción o redistribución no autorizada de este sitio o su diseño. Consultas o sugerencias: escribir por privado.</span>
     </footer>
   </div>
   <script>
