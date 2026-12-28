@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.parse
@@ -12,11 +13,45 @@ from pathlib import Path
 
 ARG_TZ = timezone(timedelta(hours=-3))
 INA_SERIES_BASE_URL = "https://alerta.ina.gob.ar/a5/obs/puntual/series"
+PNA_ALTURAS_URL = "https://contenidosweb.prefecturanaval.gob.ar/alturas/"
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 STATE_FILE = Path(os.environ.get("ALERT_STATE_FILE", ".alert_state.json"))
 OUTPUT_HTML_PATH = os.environ.get("OUTPUT_HTML_PATH", "").strip()
 TELEGRAM_CHANNEL_URL = "https://t.me/Alertas_Villa_Paranacito"
 URGENT_COOLDOWN_HOURS = 6
+
+# Mapeo de puertos en la tabla en vivo de Prefectura Naval Argentina -> series_id del INA
+PNA_PORT_TO_SERIES_ID: dict[str, int] = {
+    "PARANACITO": 43,
+    "SANTA FE": 30,
+    "ROSARIO": 34,
+    "SAN PEDRO": 38,
+    "IBICUY": 45,
+    "PASO DE LOS LIBRES": 72,
+    "MONTE CASEROS": 74,
+    "SALTO GRANDE ARRIBA": 77,
+    "SALTO GRANDE ABAJO": 78,
+    "CONCORDIA": 79,
+    "CONCEPCION DEL URUGUAY": 81,
+    "GUALEGUAYCHU": 99,
+    "BOCA GUALEGUAYCHU": 84,
+    "PUERTO RUIZ": 46,
+}
+
+PNA_MONTHS: dict[str, int] = {
+    "JAN": 1, "ENE": 1,
+    "FEB": 2,
+    "MAR": 3,
+    "APR": 4, "ABR": 4,
+    "MAY": 5,
+    "JUN": 6,
+    "JUL": 7,
+    "AUG": 8, "AGO": 8,
+    "SEP": 9, "SET": 9,
+    "OCT": 10,
+    "NOV": 11,
+    "DEC": 12, "DIC": 12,
+}
 
 # Coordenadas de Villa Paranacito
 LAT = -33.70
@@ -88,12 +123,98 @@ def fetch_observations(series_id: int, days: int = 7) -> list[dict]:
     return valid
 
 
+def parse_pna_datetime(raw: str) -> str | None:
+    """Convierte fecha/hora de Prefectura ('28/DEC/26 - 1200') a ISO UTC."""
+    m = re.search(r"(\d{1,2})/([A-Z]{3})/(\d{2,4})\s*-\s*(\d{2})(\d{2})", raw.upper())
+    if not m:
+        return None
+    day, mon_str, yr_str, hh, mm = m.groups()
+    month = PNA_MONTHS.get(mon_str)
+    if not month:
+        return None
+    year = int(yr_str)
+    if year < 100:
+        year += 2000
+    try:
+        dt_arg = datetime(year, month, int(day), int(hh), int(mm), tzinfo=ARG_TZ)
+    except ValueError:
+        return None
+    return dt_arg.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+def fetch_prefectura_live() -> dict[int, list[dict]]:
+    """Descarga la tabla en vivo de Prefectura Naval Argentina (actualizada cada 3-6 hs)."""
+    req = urllib.request.Request(
+        PNA_ALTURAS_URL,
+        headers={"User-Agent": "ParanacitoAlertBot/2.2"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            html = resp.read().decode("utf-8", errors="replace")
+    except (urllib.error.URLError, TimeoutError) as exc:
+        print(f"Aviso: no se pudo leer Prefectura en vivo: {exc}", file=sys.stderr)
+        return {}
+
+    parsed: dict[int, list[dict]] = {}
+    for row_match in re.finditer(r"(?is)<tr\b[^>]*>(?:(?!</tr).)*?</tr>", html):
+        row = row_match.group(0)
+        port_m = re.search(r'(?is)<th[^>]*data-label="Puerto:"[^>]*>(.*?)</th>', row)
+        if not port_m:
+            continue
+        port_name = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", port_m.group(1))).strip().upper()
+        series_id = PNA_PORT_TO_SERIES_ID.get(port_name)
+        if not series_id:
+            continue
+
+        def extract_cell(label: str) -> str:
+            cm = re.search(rf'(?is)data-label="{re.escape(label)}"[^>]*>(.*?)</td>', row)
+            if not cm:
+                return ""
+            return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", cm.group(1))).strip()
+
+        obs_list: list[dict] = []
+        prev_val_str = extract_cell("Registro Anterior:").replace(",", ".")
+        prev_dt_iso = parse_pna_datetime(extract_cell("Fecha Anterior:"))
+        if prev_dt_iso:
+            try:
+                obs_list.append({"timestart": prev_dt_iso, "valor": float(prev_val_str)})
+            except ValueError:
+                pass
+
+        cur_val_str = extract_cell("Ultimo Registro:").replace(",", ".")
+        cur_dt_iso = parse_pna_datetime(extract_cell("Fecha Hora:"))
+        if cur_dt_iso:
+            try:
+                obs_list.append({"timestart": cur_dt_iso, "valor": float(cur_val_str)})
+            except ValueError:
+                pass
+
+        if obs_list:
+            parsed[series_id] = obs_list
+
+    return parsed
+
+
+def merge_observations(ina_obs: list[dict], pna_obs: list[dict]) -> list[dict]:
+    """Fusiona historial del INA con los últimos registros en vivo de Prefectura."""
+    if not pna_obs:
+        return ina_obs
+    by_ts: dict[str, dict] = {row["timestart"]: row for row in ina_obs}
+    for row in pna_obs:
+        by_ts[row["timestart"]] = row
+    merged = list(by_ts.values())
+    merged.sort(key=lambda r: r["timestart"])
+    return merged
+
+
 def fetch_all_stations() -> tuple[list[dict], dict[int, list[dict]]]:
-    """Descarga en paralelo la estación principal y todas las estaciones de contexto."""
+    """Descarga en paralelo INA + Prefectura en vivo y fusiona los datos más recientes."""
     all_ids = [MAIN_STATION_ID, *[s.series_id for s in UPSTREAM_STATIONS]]
     results: dict[int, list[dict]] = {}
+    pna_live: dict[int, list[dict]] = {}
 
-    with ThreadPoolExecutor(max_workers=6) as executor:
+    with ThreadPoolExecutor(max_workers=7) as executor:
+        pna_future = executor.submit(fetch_prefectura_live)
         futures = {
             executor.submit(fetch_observations, sid, 7 if sid == MAIN_STATION_ID else 4): sid
             for sid in all_ids
@@ -105,6 +226,13 @@ def fetch_all_stations() -> tuple[list[dict], dict[int, list[dict]]]:
             except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
                 print(f"Aviso: no se pudo leer serie {sid}: {exc}", file=sys.stderr)
                 results[sid] = []
+        try:
+            pna_live = pna_future.result()
+        except Exception as exc:
+            print(f"Aviso: error al procesar Prefectura en vivo: {exc}", file=sys.stderr)
+
+    for sid in all_ids:
+        results[sid] = merge_observations(results.get(sid, []), pna_live.get(sid, []))
 
     return results.get(MAIN_STATION_ID, []), results
 
@@ -464,15 +592,23 @@ def load_alert_state() -> dict:
         return {}
 
 
-def save_alert_state(reason: str, main_val: float) -> None:
-    """Guarda el último aviso urgente enviado con su timestamp y nivel."""
-    payload = {
-        "last_urgent_at": datetime.now(timezone.utc).isoformat(),
-        "last_reason": reason,
-        "last_level": main_val,
-    }
+def save_alert_state(
+    state: dict,
+    *,
+    urgent_reason: str | None = None,
+    main_val: float | None = None,
+    daily_slot: str | None = None,
+) -> None:
+    """Actualiza el archivo de estado con el último envío diario y/o urgente."""
+    updated = dict(state)
+    if urgent_reason is not None and main_val is not None:
+        updated["last_urgent_at"] = datetime.now(timezone.utc).isoformat()
+        updated["last_reason"] = urgent_reason
+        updated["last_level"] = main_val
+    if daily_slot is not None:
+        updated["last_daily_slot"] = daily_slot
     try:
-        STATE_FILE.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        STATE_FILE.write_text(json.dumps(updated, indent=2), encoding="utf-8")
     except OSError as exc:
         print(f"Aviso: no se pudo guardar {STATE_FILE}: {exc}", file=sys.stderr)
 
@@ -505,17 +641,25 @@ def should_send_now(
     all_obs: dict[int, list[dict]],
     wx: dict,
     force: bool,
-) -> tuple[bool, str, bool]:
-    """Devuelve (enviar, motivo, es_urgente)."""
+    state: dict,
+) -> tuple[bool, str, bool, str | None]:
+    """Devuelve (enviar, motivo, es_urgente, daily_slot)."""
     if force:
-        return True, "envío manual o forzado", False
+        return True, "envío manual o forzado", False, None
 
     if os.environ.get("GITHUB_EVENT_NAME", "") == "workflow_dispatch":
-        return True, "ejecución manual desde GitHub", False
+        return True, "ejecución manual desde GitHub", False, None
 
     now_arg = datetime.now(ARG_TZ)
-    if now_arg.hour in (8, 9, 20, 21):
-        return True, "reporte diario programado", False
+    today_str = now_arg.strftime("%Y-%m-%d")
+    if now_arg.hour in (8, 9):
+        slot = f"{today_str}-AM"
+        if state.get("last_daily_slot") != slot:
+            return True, "reporte diario programado (mañana)", False, slot
+    elif now_arg.hour in (20, 21):
+        slot = f"{today_str}-PM"
+        if state.get("last_daily_slot") != slot:
+            return True, "reporte diario programado (noche)", False, slot
 
     urgent_reason = ""
     main_val = float(main_obs[-1]["valor"]) if main_obs else 0.0
@@ -542,13 +686,12 @@ def should_send_now(
         urgent_reason = "pronóstico de sudestada fuerte"
 
     if not urgent_reason:
-        return False, "chequeo intermedio sin novedades urgentes", False
+        return False, "chequeo intermedio sin novedades urgentes", False, None
 
-    state = load_alert_state()
     if is_in_urgent_cooldown(urgent_reason, main_val, state):
-        return False, f"aviso urgente silenciado por cooldown ({urgent_reason})", False
+        return False, f"aviso urgente silenciado por cooldown ({urgent_reason})", False, None
 
-    return True, f"alerta urgente: {urgent_reason}", True
+    return True, f"alerta urgente: {urgent_reason}", True, None
 
 
 def build_message(
@@ -908,8 +1051,9 @@ def main() -> int:
     if OUTPUT_HTML_PATH:
         write_html_output(OUTPUT_HTML_PATH, build_html_page(main_obs, all_obs, wx))
 
+    state = load_alert_state()
     force = "--force" in sys.argv or "--dry-run" in sys.argv
-    send_now, reason, is_urgent = should_send_now(main_obs, all_obs, wx, force=force)
+    send_now, reason, is_urgent, daily_slot = should_send_now(main_obs, all_obs, wx, force=force, state=state)
     message = build_message(main_obs, all_obs, wx, reason=reason)
 
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -938,8 +1082,13 @@ def main() -> int:
         print("Errores al enviar a Telegram: " + "; ".join(errors), file=sys.stderr)
         return 1
 
-    if is_urgent and main_obs:
-        save_alert_state(reason, float(main_obs[-1]["valor"]))
+    if daily_slot or (is_urgent and main_obs):
+        save_alert_state(
+            state,
+            urgent_reason=reason if is_urgent else None,
+            main_val=float(main_obs[-1]["valor"]) if (is_urgent and main_obs) else None,
+            daily_slot=daily_slot,
+        )
 
     return 0
 

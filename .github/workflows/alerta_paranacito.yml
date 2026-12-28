@@ -2,9 +2,9 @@ name: Alerta Río Villa Paranacito
 
 on:
   schedule:
-    # Cada 3 horas: actualiza la web en GitHub Pages siempre, envía reportes fijos a las 08:00 y 20:00 ARG
-    # y chequeos silenciosos en el medio con cooldown de 6 hs para no repetir avisos urgentes.
-    - cron: "0 2,5,8,11,14,17,20,23 * * *"
+    # Cada 30 minutos: actualiza la web en GitHub Pages siempre con Prefectura en vivo + INA + clima.
+    # En Telegram envía reportes diarios una sola vez a las 08:00 y 20:00 ARG, más avisos urgentes con cooldown de 6 hs.
+    - cron: "*/30 * * * *"
   workflow_dispatch: # Permite ejecutarlo manualmente desde GitHub en cualquier momento
 
 permissions:
