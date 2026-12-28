@@ -8,10 +8,13 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from html import escape
+from pathlib import Path
 
 ARG_TZ = timezone(timedelta(hours=-3))
 INA_SERIES_BASE_URL = "https://alerta.ina.gob.ar/a5/obs/puntual/series"
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
+STATE_FILE = Path(os.environ.get("ALERT_STATE_FILE", ".alert_state.json"))
+URGENT_COOLDOWN_HOURS = 6
 
 # Coordenadas de Villa Paranacito
 LAT = -33.70
@@ -59,7 +62,7 @@ def http_get_json(url: str, timeout: int = 15) -> dict | list:
     """Realiza un GET HTTP y devuelve el JSON decodificado."""
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "ParanacitoAlertBot/2.0"},
+        headers={"User-Agent": "ParanacitoAlertBot/2.1"},
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
@@ -102,14 +105,14 @@ def fetch_all_stations() -> tuple[list[dict], dict[int, list[dict]]]:
 
 
 def fetch_weather() -> dict | None:
-    """Consulta viento y lluvia actual + próximas 24 hs en Villa Paranacito (Open-Meteo)."""
+    """Consulta viento y lluvia actual + próximas 72 hs en Villa Paranacito (Open-Meteo)."""
     params = urllib.parse.urlencode(
         {
             "latitude": LAT,
             "longitude": LON,
             "current": "temperature_2m,precipitation,wind_speed_10m,wind_direction_10m,wind_gusts_10m",
-            "hourly": "wind_speed_10m,wind_direction_10m,wind_gusts_10m,precipitation",
-            "forecast_days": 2,
+            "hourly": "wind_speed_10m,wind_direction_10m,wind_gusts_10m,precipitation,precipitation_probability",
+            "forecast_days": 3,
             "timezone": "America/Argentina/Buenos_Aires",
         }
     )
@@ -140,7 +143,7 @@ def is_sudestada_wind(deg: float, speed: float, gusts: float) -> bool:
 
 
 def analyze_weather(weather: dict | None) -> dict:
-    """Resume clima actual, riesgo de sudestada y lluvia en próximas 24 hs."""
+    """Resume clima actual, riesgo de sudestada y lluvia en próximas 24 hs y 48-72 hs."""
     if not weather or "current" not in weather:
         return {"available": False}
 
@@ -157,33 +160,48 @@ def analyze_weather(weather: dict | None) -> dict:
     h_dirs = hourly.get("wind_direction_10m", [])
     h_gusts = hourly.get("wind_gusts_10m", [])
     h_rain = hourly.get("precipitation", [])
+    h_prob = hourly.get("precipitation_probability", [])
 
     now_local = datetime.now(ARG_TZ).replace(tzinfo=None)
     limit_24h = now_local + timedelta(hours=24)
+    limit_72h = now_local + timedelta(hours=72)
 
     rain_24h = 0.0
+    rain_72h = 0.0
+    prob_24h = 0
+    prob_72h = 0
     max_se_speed = 0.0
     max_se_gusts = 0.0
-    sudestada_risk = is_sudestada_wind(wind_deg, wind_speed, wind_gusts)
+    sudestada_24h = is_sudestada_wind(wind_deg, wind_speed, wind_gusts)
+    sudestada_72h = sudestada_24h
 
     for i, t_str in enumerate(times):
         try:
             t = datetime.fromisoformat(t_str)
         except ValueError:
             continue
-        if not (now_local <= t <= limit_24h):
+        if not (now_local <= t <= limit_72h):
             continue
 
         rain_val = float(h_rain[i]) if i < len(h_rain) and h_rain[i] is not None else 0.0
-        rain_24h += rain_val
-
+        prob_val = int(h_prob[i]) if i < len(h_prob) and h_prob[i] is not None else 0
         spd = float(h_speeds[i]) if i < len(h_speeds) and h_speeds[i] is not None else 0.0
         gst = float(h_gusts[i]) if i < len(h_gusts) and h_gusts[i] is not None else 0.0
         deg = float(h_dirs[i]) if i < len(h_dirs) and h_dirs[i] is not None else 0.0
-        if is_sudestada_wind(deg, spd, gst):
-            sudestada_risk = True
+
+        rain_72h += rain_val
+        prob_72h = max(prob_72h, prob_val)
+        is_se = is_sudestada_wind(deg, spd, gst)
+        if is_se:
+            sudestada_72h = True
             max_se_speed = max(max_se_speed, spd)
             max_se_gusts = max(max_se_gusts, gst)
+
+        if t <= limit_24h:
+            rain_24h += rain_val
+            prob_24h = max(prob_24h, prob_val)
+            if is_se:
+                sudestada_24h = True
 
     strong_sudestada = max_se_speed >= 35 or max_se_gusts >= 50 or (
         is_sudestada_wind(wind_deg, wind_speed, wind_gusts) and (wind_speed >= 35 or wind_gusts >= 50)
@@ -196,7 +214,11 @@ def analyze_weather(weather: dict | None) -> dict:
         "wind_gusts": wind_gusts,
         "wind_dir": wind_dir,
         "rain_24h": rain_24h,
-        "sudestada_risk": sudestada_risk,
+        "rain_72h": rain_72h,
+        "prob_24h": prob_24h,
+        "prob_72h": prob_72h,
+        "sudestada_risk": sudestada_24h,
+        "sudestada_72h": sudestada_72h,
         "strong_sudestada": strong_sudestada,
         "max_se_speed": max_se_speed,
         "max_se_gusts": max_se_gusts,
@@ -227,6 +249,21 @@ def get_trend_label(current: float, previous: float | None) -> str:
     return "➡️ <b>ESTABLE</b> (sin cambios)"
 
 
+def get_station_diff(obs: list[dict]) -> float | None:
+    """Devuelve la variación reciente de una estación (últimas ~3h en alta frecuencia, o dato previo)."""
+    if len(obs) < 2:
+        return None
+    latest = obs[-1]
+    val = float(latest["valor"])
+    prev_val = float(obs[-2]["valor"])
+    if len(obs) >= 12:
+        target_dt = parse_iso_to_arg(latest["timestart"]) - timedelta(hours=3)
+        older = [o for o in obs[:-1] if parse_iso_to_arg(o["timestart"]) <= target_dt]
+        if older:
+            prev_val = float(older[-1]["valor"])
+    return val - prev_val
+
+
 def format_station_line(cfg: StationConfig, obs: list[dict]) -> tuple[str, str]:
     """Formatea una línea compacta de estación y devuelve (texto, estado: 'evac'|'alert'|'normal'|'nodata')."""
     if not obs:
@@ -234,19 +271,10 @@ def format_station_line(cfg: StationConfig, obs: list[dict]) -> tuple[str, str]:
 
     latest = obs[-1]
     val = float(latest["valor"])
-
-    # Comparar contra dato de hace ~3-24h según frecuencia de la serie
-    prev_val = float(obs[-2]["valor"]) if len(obs) >= 2 else None
-    if len(obs) >= 12:
-        # Series de alta frecuencia (5-60 min): comparar contra ~3 horas atrás si existe
-        target_dt = parse_iso_to_arg(latest["timestart"]) - timedelta(hours=3)
-        older = [o for o in obs[:-1] if parse_iso_to_arg(o["timestart"]) <= target_dt]
-        if older:
-            prev_val = float(older[-1]["valor"])
+    diff = get_station_diff(obs)
 
     arrow = ""
-    if prev_val is not None:
-        diff = val - prev_val
+    if diff is not None:
         if diff > 0.02:
             arrow = f" ↑ (+{diff:.2f})"
         elif diff < -0.02:
@@ -270,6 +298,62 @@ def format_station_line(cfg: StationConfig, obs: list[dict]) -> tuple[str, str]:
     note = f" ({escape(cfg.note)})" if cfg.note else ""
     line = f"  {icon} <b>{escape(cfg.name)}</b>: <code>{val:.2f} m</code>{arrow}{tag} <i>({dt_str})</i>{note}"
     return line, state
+
+
+def estimate_surge_risk(
+    main_val: float,
+    main_diff: float | None,
+    all_obs: dict[int, list[dict]],
+    upstream_states: dict[str, list[str]],
+    wx: dict,
+) -> tuple[str, str]:
+    """Estima riesgo combinado de repunte ('Bajo', 'Medio', 'Alto') cruzando cuenca + clima."""
+    score = 0
+    reasons = []
+
+    if main_val >= ALERT_LEVEL:
+        score += 2
+        reasons.append("río local ya en alerta/evacuación")
+    if main_diff is not None and main_diff >= 0.05:
+        score += 1
+        reasons.append("tendencia en subida")
+
+    high_up = len(upstream_states["evac"]) + len(upstream_states["alert"])
+    if high_up >= 3:
+        score += 2
+        reasons.append("varias estaciones aguas arriba altas")
+    elif high_up >= 1:
+        score += 1
+        reasons.append("alerta aguas arriba")
+
+    # Vecinos directos y desembocadura subiendo
+    for sid, label in ((45, "Ibicuy"), (3280, "Nueva Palmira"), (52, "San Fernando")):
+        diff = get_station_diff(all_obs.get(sid, []))
+        if diff is not None and diff >= 0.12:
+            score += 1
+            reasons.append(f"{label} subiendo")
+            break
+
+    if wx.get("available"):
+        if wx["sudestada_risk"]:
+            score += 2
+            reasons.append("viento SE en próximas 24 hs")
+        elif wx["sudestada_72h"]:
+            score += 1
+            reasons.append("viento SE en 48–72 hs")
+        if wx["rain_72h"] >= 35:
+            score += 1
+            reasons.append(f"lluvia fuerte prevista ({wx['rain_72h']:.0f} mm en 72 hs)")
+
+    if score >= 4:
+        badge = "🔴 <b>ALTO</b>"
+    elif score >= 2:
+        badge = "🟡 <b>MEDIO</b>"
+    else:
+        badge = "🟢 <b>BAJO</b>"
+
+    detail = ", ".join(reasons) if reasons else "sin señales de crecida ni sudestada"
+    return badge, detail
 
 
 def build_plain_summary(
@@ -306,10 +390,58 @@ def build_plain_summary(
     if wx.get("available"):
         if wx["sudestada_risk"]:
             parts.append("Ojo con el viento del sudeste en las próximas 24 hs, que puede frenar el desagüe del río.")
+        elif wx["sudestada_72h"]:
+            parts.append("Se ve viento del sudeste entre 48 y 72 hs; conviene seguirlo de cerca.")
         else:
-            parts.append("Sin sudestada prevista para las próximas 24 hs.")
+            parts.append("Sin sudestada prevista para los próximos 3 días.")
 
     return " ".join(parts)
+
+
+def load_alert_state() -> dict:
+    """Lee el estado previo de alertas urgentes para evitar mensajes repetidos."""
+    if not STATE_FILE.exists():
+        return {}
+    try:
+        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_alert_state(reason: str, main_val: float) -> None:
+    """Guarda el último aviso urgente enviado con su timestamp y nivel."""
+    payload = {
+        "last_urgent_at": datetime.now(timezone.utc).isoformat(),
+        "last_reason": reason,
+        "last_level": main_val,
+    }
+    try:
+        STATE_FILE.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    except OSError as exc:
+        print(f"Aviso: no se pudo guardar {STATE_FILE}: {exc}", file=sys.stderr)
+
+
+def is_in_urgent_cooldown(reason: str, main_val: float, state: dict) -> bool:
+    """Evita repetir avisos urgentes dentro del cooldown salvo que empeore significativamente."""
+    last_at_str = state.get("last_urgent_at")
+    if not last_at_str:
+        return False
+    try:
+        last_at = datetime.fromisoformat(last_at_str)
+    except ValueError:
+        return False
+
+    elapsed = datetime.now(timezone.utc) - last_at
+    if elapsed >= timedelta(hours=URGENT_COOLDOWN_HOURS):
+        return False
+
+    last_level = float(state.get("last_level", 0.0))
+    crossed_evac = last_level < EVACUATION_LEVEL <= main_val
+    jumped_more = (main_val - last_level) >= 0.08
+    if crossed_evac or jumped_more:
+        return False
+
+    return state.get("last_reason") == reason or elapsed < timedelta(hours=URGENT_COOLDOWN_HOURS)
 
 
 def should_send_now(
@@ -317,49 +449,50 @@ def should_send_now(
     all_obs: dict[int, list[dict]],
     wx: dict,
     force: bool,
-) -> tuple[bool, str]:
-    """Decide si corresponde enviar mensaje (siempre a las 08/20 hs o manual; fuera de horario solo si hay novedad urgente)."""
+) -> tuple[bool, str, bool]:
+    """Devuelve (enviar, motivo, es_urgente)."""
     if force:
-        return True, "envío manual o forzado"
+        return True, "envío manual o forzado", False
 
-    event_name = os.environ.get("GITHUB_EVENT_NAME", "")
-    if event_name == "workflow_dispatch":
-        return True, "ejecución manual desde GitHub"
+    if os.environ.get("GITHUB_EVENT_NAME", "") == "workflow_dispatch":
+        return True, "ejecución manual desde GitHub", False
 
     now_arg = datetime.now(ARG_TZ)
-    # Reportes diarios fijos: 08:00 y 20:00 hs ARG (con margen por demoras de GitHub Actions)
     if now_arg.hour in (8, 9, 20, 21):
-        return True, "reporte diario programado"
+        return True, "reporte diario programado", False
 
-    # Chequeos intermedios: solo avisar si hay subida activa o riesgo fuerte
+    urgent_reason = ""
+    main_val = float(main_obs[-1]["valor"]) if main_obs else 0.0
+
     if main_obs:
-        cur = float(main_obs[-1]["valor"])
         prev = float(main_obs[-2]["valor"]) if len(main_obs) >= 2 else None
-        diff = (cur - prev) if prev is not None else 0.0
+        diff = (main_val - prev) if prev is not None else 0.0
 
-        if cur >= EVACUATION_LEVEL and diff >= 0.02:
-            return True, "alerta urgente: nivel de evacuación en aumento"
-        if cur >= ALERT_LEVEL and diff >= 0.03:
-            return True, "alerta urgente: nivel de alerta en aumento"
-        if diff >= 0.10:
-            return True, "alerta urgente: crecida rápida en Villa Paranacito"
+        if main_val >= EVACUATION_LEVEL and diff >= 0.02:
+            urgent_reason = "nivel de evacuación en aumento"
+        elif main_val >= ALERT_LEVEL and diff >= 0.03:
+            urgent_reason = "nivel de alerta en aumento"
+        elif diff >= 0.10:
+            urgent_reason = "crecida rápida en Villa Paranacito"
 
-    # Estaciones en vivo del Delta / Río de la Plata (Nueva Palmira 3280, San Fernando 52, Buenos Aires 85)
-    for sid, label in ((3280, "Nueva Palmira"), (52, "San Fernando"), (85, "Buenos Aires")):
-        obs = all_obs.get(sid, [])
-        if len(obs) >= 2:
-            latest_dt = parse_iso_to_arg(obs[-1]["timestart"])
-            target_dt = latest_dt - timedelta(hours=3)
-            older = [o for o in obs[:-1] if parse_iso_to_arg(o["timestart"]) <= target_dt]
-            if older:
-                jump = float(obs[-1]["valor"]) - float(older[-1]["valor"])
-                if jump >= 0.25:
-                    return True, f"alerta urgente: subida rápida en {label} (+{jump:.2f} m)"
+    if not urgent_reason:
+        for sid, label in ((3280, "Nueva Palmira"), (52, "San Fernando"), (85, "Buenos Aires")):
+            jump = get_station_diff(all_obs.get(sid, []))
+            if jump is not None and jump >= 0.25:
+                urgent_reason = f"subida rápida en {label} (+{jump:.2f} m)"
+                break
 
-    if wx.get("strong_sudestada"):
-        return True, "alerta urgente: pronóstico de sudestada fuerte"
+    if not urgent_reason and wx.get("strong_sudestada"):
+        urgent_reason = "pronóstico de sudestada fuerte"
 
-    return False, "chequeo intermedio sin novedades urgentes"
+    if not urgent_reason:
+        return False, "chequeo intermedio sin novedades urgentes", False
+
+    state = load_alert_state()
+    if is_in_urgent_cooldown(urgent_reason, main_val, state):
+        return False, f"aviso urgente silenciado por cooldown ({urgent_reason})", False
+
+    return True, f"alerta urgente: {urgent_reason}", True
 
 
 def build_message(
@@ -386,14 +519,12 @@ def build_message(
     status = get_status_label(current_val)
     trend = get_trend_label(current_val, prev_val)
 
-    # Historial reciente (últimos 4)
     history_lines = []
     for obs in main_obs[-4:]:
         dt = parse_iso_to_arg(obs["timestart"]).strftime("%d/%m %H:%M")
         val = float(obs["valor"])
         history_lines.append(f"  • {dt}: <b>{val:.2f} m</b>")
 
-    # Estaciones de contexto agrupadas
     grouped_lines: dict[str, list[str]] = {"parana": [], "uruguay": [], "tributary": [], "plata": []}
     upstream_states: dict[str, list[str]] = {"evac": [], "alert": [], "normal": [], "nodata": []}
 
@@ -402,25 +533,24 @@ def build_message(
         grouped_lines[cfg.group].append(line)
         upstream_states[st].append(cfg.name)
 
+    risk_badge, risk_detail = estimate_surge_risk(current_val, main_diff, all_obs, upstream_states, wx)
     summary = build_plain_summary(current_val, main_diff, upstream_states, wx)
 
-    # Clima / Sudestada
     if wx.get("available"):
-        se_note = (
-            "⚠️ <b>Con riesgo de sudestada</b> (viento del SE/S)"
-            if wx["sudestada_risk"]
-            else "🟢 Sin sudestada prevista"
-        )
-        rain_note = (
-            f"🌧️ Lluvia próximas 24 hs: <b>{wx['rain_24h']:.1f} mm</b>"
-            if wx["rain_24h"] >= 0.5
-            else "☀️ Sin lluvias importantes en las próximas 24 hs"
-        )
+        if wx["sudestada_risk"]:
+            se_note = "⚠️ <b>Con riesgo de sudestada hoy</b> (viento SE/S)"
+        elif wx["sudestada_72h"]:
+            se_note = "🟡 <b>Posible viento SE/S en 48–72 hs</b>"
+        else:
+            se_note = "🟢 Sin sudestada prevista en los próximos 3 días"
+
+        rain_24 = f"<b>{wx['rain_24h']:.1f} mm</b> (prob. {wx['prob_24h']}%)"
+        rain_72 = f"<b>{wx['rain_72h']:.1f} mm</b> (prob. {wx['prob_72h']}%)"
         weather_block = [
             "🌬️ <b>Clima y Sudestada (Villa Paranacito)</b>",
             f"  • Ahora: <b>{wx['temp']:.0f}°C</b> | Viento <b>{wx['wind_dir']} {wx['wind_speed']:.0f} km/h</b> (ráfagas {wx['wind_gusts']:.0f} km/h)",
             f"  • {se_note}",
-            f"  • {rain_note}",
+            f"  • 🌧️ Lluvia 24 hs: {rain_24} | Próximos 3 días: {rain_72}",
         ]
     else:
         weather_block = ["🌬️ <b>Clima:</b> sin datos meteorológicos disponibles en este momento."]
@@ -434,6 +564,7 @@ def build_message(
         f"🕒 <b>Último dato oficial:</b> {latest_dt.strftime('%d/%m/%Y %H:%M')} hs",
         f"📊 <b>Tendencia:</b> {trend}",
         f"🚦 <b>Estado:</b> {status}",
+        f"🧭 <b>Riesgo de repunte (24–72 hs):</b> {risk_badge} <i>({escape(risk_detail)})</i>",
         "",
         f"💬 <b>En resumen:</b> {escape(summary)}",
         "",
@@ -493,7 +624,7 @@ def main() -> int:
     wx = analyze_weather(fetch_weather())
 
     force = "--force" in sys.argv or "--dry-run" in sys.argv
-    send_now, reason = should_send_now(main_obs, all_obs, wx, force=force)
+    send_now, reason, is_urgent = should_send_now(main_obs, all_obs, wx, force=force)
     message = build_message(main_obs, all_obs, wx, reason=reason)
 
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -521,6 +652,9 @@ def main() -> int:
     if errors:
         print("Errores al enviar a Telegram: " + "; ".join(errors), file=sys.stderr)
         return 1
+
+    if is_urgent and main_obs:
+        save_alert_state(reason, float(main_obs[-1]["valor"]))
 
     return 0
 

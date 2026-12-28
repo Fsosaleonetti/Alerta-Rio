@@ -3,7 +3,7 @@ name: Alerta Río Villa Paranacito
 on:
   schedule:
     # Cada 3 horas: reportes fijos a las 08:00 y 20:00 ARG (11:00 y 23:00 UTC)
-    # y chequeos silenciosos en el medio que solo avisan si hay crecida rápida o sudestada fuerte.
+    # y chequeos silenciosos en el medio con cooldown de 6 hs para no repetir avisos urgentes.
     - cron: "0 2,5,8,11,14,17,20,23 * * *"
   workflow_dispatch: # Permite ejecutarlo manualmente desde GitHub en cualquier momento
 
@@ -20,9 +20,18 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Restaurar estado previo de alertas urgentes
+        uses: actions/cache@v4
+        with:
+          path: .alert_state.json
+          key: alert-state-${{ github.run_id }}
+          restore-keys: |
+            alert-state-
+
       - name: Consultar cuenca, clima y enviar alerta por Telegram
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           GITHUB_EVENT_NAME: ${{ github.event_name }}
+          ALERT_STATE_FILE: .alert_state.json
         run: python bot.py
