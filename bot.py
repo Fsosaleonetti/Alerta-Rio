@@ -13,7 +13,10 @@ from pathlib import Path
 
 ARG_TZ = timezone(timedelta(hours=-3))
 INA_SERIES_BASE_URL = "https://alerta.ina.gob.ar/a5/obs/puntual/series"
-PNA_ALTURAS_URL = "https://contenidosweb.prefecturanaval.gob.ar/alturas/"
+PNA_ALTURAS_URL = os.environ.get(
+    "PNA_ALTURAS_URL",
+    "https://contenidosweb.prefecturanaval.gob.ar/alturas/",
+).strip()
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 STATE_FILE = Path(os.environ.get("ALERT_STATE_FILE", ".alert_state.json"))
 OUTPUT_HTML_PATH = os.environ.get("OUTPUT_HTML_PATH", "").strip()
