@@ -44,6 +44,7 @@ jobs:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           ALERT_STATE_FILE: .alert_state.json
           OUTPUT_HTML_PATH: _site/index.html
+          PNA_ALTURAS_URL: https://alerta-rio-sooty.vercel.app/api/prefectura
         run: python bot.py
 
       - name: Configurar GitHub Pages
