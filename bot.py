@@ -265,39 +265,53 @@ def get_station_diff(obs: list[dict]) -> float | None:
 
 
 def format_station_line(cfg: StationConfig, obs: list[dict]) -> tuple[str, str]:
-    """Formatea una línea compacta de estación y devuelve (texto, estado: 'evac'|'alert'|'normal'|'nodata')."""
+    """Formatea una estación en renglones limpios: primero estado/nombre/altura, abajo umbral y fecha."""
     if not obs:
-        return f"  • {escape(cfg.name)}: sin datos recientes", "nodata"
+        return f"⚪ <b>{escape(cfg.name)}</b>: sin datos recientes", "nodata"
 
     latest = obs[-1]
     val = float(latest["valor"])
     diff = get_station_diff(obs)
 
-    arrow = ""
-    if diff is not None:
-        if diff > 0.02:
-            arrow = f" ↑ (+{diff:.2f})"
-        elif diff < -0.02:
-            arrow = f" ↓ ({diff:.2f})"
-        else:
-            arrow = " ="
+    # Flecha y variación
+    if diff is not None and diff > 0.02:
+        trend_arrow = "⬆️"
+        diff_str = f" (+{diff:.2f})"
+    elif diff is not None and diff < -0.02:
+        trend_arrow = "⬇️"
+        diff_str = f" ({diff:.2f})"
+    else:
+        trend_arrow = "➡️"
+        diff_str = " (=)"
 
+    # Color según impacto para Villa Paranacito: rojo = malo, amarillo = precaución (sube), verde = bueno
     state = "normal"
-    icon = "🟢"
-    tag = ""
+    threshold_line = ""
     if cfg.evacuation is not None and val >= cfg.evacuation:
-        icon = "🚨"
+        color = "🔴"
         state = "evac"
-        tag = f" [EVAC ≥{cfg.evacuation:.2f}]"
+        threshold_line = f"   <i>↳ 🚨 En evacuación (≥ {cfg.evacuation:.2f} m)</i>"
     elif cfg.alert is not None and val >= cfg.alert:
-        icon = "⚠️"
+        color = "🔴"
         state = "alert"
-        tag = f" [ALERTA ≥{cfg.alert:.2f}]"
+        threshold_line = f"   <i>↳ ⚠️ En alerta (≥ {cfg.alert:.2f} m)</i>"
+    elif diff is not None and diff > 0.02:
+        color = "🟡"
+        if cfg.alert is not None:
+            threshold_line = f"   <i>↳ Alerta desde {cfg.alert:.2f} m</i>"
+    else:
+        color = "🟢"
+        if cfg.alert is not None:
+            threshold_line = f"   <i>↳ Alerta desde {cfg.alert:.2f} m</i>"
 
     dt_str = parse_iso_to_arg(latest["timestart"]).strftime("%d/%m %H:%M")
-    note = f" ({escape(cfg.note)})" if cfg.note else ""
-    line = f"  {icon} <b>{escape(cfg.name)}</b>: <code>{val:.2f} m</code>{arrow}{tag} <i>({dt_str})</i>{note}"
-    return line, state
+    note = f" • {escape(cfg.note)}" if cfg.note else ""
+
+    lines = [f"{color}{trend_arrow} <b>{escape(cfg.name)}</b>: <code>{val:.2f} m</code>{diff_str}"]
+    if threshold_line:
+        lines.append(threshold_line)
+    lines.append(f"   <i>↳ {dt_str} hs{note}</i>")
+    return "\n".join(lines), state
 
 
 def estimate_surge_risk(
@@ -521,7 +535,7 @@ def build_message(
 
     history_lines = []
     for obs in main_obs[-4:]:
-        dt = parse_iso_to_arg(obs["timestart"]).strftime("%d/%m %H:%M")
+        dt = parse_iso_to_arg(obs["timestart"]).strftime("%d/%m (%H hs)")
         val = float(obs["valor"])
         history_lines.append(f"  • {dt}: <b>{val:.2f} m</b>")
 
@@ -559,12 +573,12 @@ def build_message(
     header_extra = f"\n⚡ <i>Aviso anticipado ({escape(reason)})</i>" if "urgente" in reason else ""
 
     lines = [
-        f"🌊 <b>Estado del agua — Villa Paranacito</b>{header_extra}",
-        f"📏 <b>Altura actual:</b> <code>{current_val:.2f} m</code>",
-        f"🕒 <b>Último dato oficial:</b> {latest_dt.strftime('%d/%m/%Y %H:%M')} hs",
-        f"📊 <b>Tendencia:</b> {trend}",
-        f"🚦 <b>Estado:</b> {status}",
-        f"🧭 <b>Riesgo de repunte (24–72 hs):</b> {risk_badge} <i>({escape(risk_detail)})</i>",
+        f"🌊 <b>Villa Paranacito</b> — <code>{current_val:.2f} m</code>{header_extra}",
+        f"🚦 {status}",
+        f"📊 {trend}",
+        f"🧭 <b>Riesgo de repunte (24–72 hs):</b> {risk_badge}",
+        f"   <i>↳ {escape(risk_detail)}</i>",
+        f"   <i>↳ Dato oficial: {latest_dt.strftime('%d/%m/%Y %H:%M')} hs</i>",
         "",
         f"💬 <b>En resumen:</b> {escape(summary)}",
         "",
