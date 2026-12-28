@@ -44,10 +44,13 @@ UPSTREAM_STATIONS: tuple[StationConfig, ...] = (
     StationConfig(38, "San Pedro", "parana", alert=3.40, evacuation=3.60),
     StationConfig(45, "Ibicuy", "parana", alert=2.00, evacuation=2.30),
     # Río Uruguay y Represa Salto Grande
+    StationConfig(72, "Paso de los Libres", "uruguay", alert=7.50, evacuation=8.50),
+    StationConfig(74, "Monte Caseros", "uruguay", alert=7.50, evacuation=8.50),
     StationConfig(77, "Salto Grande (Embalse)", "uruguay", alert=35.50, evacuation=36.00),
     StationConfig(78, "Salto Grande (Abajo)", "uruguay", alert=17.30, evacuation=17.80),
     StationConfig(79, "Concordia", "uruguay", alert=11.00, evacuation=12.50),
     StationConfig(81, "Concepción del Uruguay", "uruguay", alert=5.30, evacuation=6.30),
+    StationConfig(99, "Gualeguaychú", "uruguay", alert=3.50, evacuation=3.80),
     StationConfig(84, "Boca Gualeguaychú", "uruguay", alert=2.90, evacuation=3.10),
     StationConfig(3280, "Nueva Palmira", "uruguay", note="dato horario"),
     # Afluente cercano
