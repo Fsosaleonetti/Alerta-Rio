@@ -704,24 +704,16 @@ def should_send_now(
     wx: dict,
     force: bool,
     state: dict,
-) -> tuple[bool, str, bool, str | None]:
-    """Devuelve (enviar, motivo, es_urgente, daily_slot)."""
+) -> tuple[bool, str, bool]:
+    """Devuelve (enviar, motivo, es_urgente). De 08:00 a 00:00 envía cada 30 min en silencio; urgencias suenan siempre."""
     if force:
-        return True, "envío manual o forzado", False, None
+        return True, "envío manual o forzado", False
 
     if os.environ.get("GITHUB_EVENT_NAME", "") == "workflow_dispatch":
-        return True, "ejecución manual desde GitHub", False, None
+        return True, "ejecución manual desde GitHub", False
 
     now_arg = datetime.now(ARG_TZ)
-    today_str = now_arg.strftime("%Y-%m-%d")
-    if now_arg.hour in (8, 9):
-        slot = f"{today_str}-AM"
-        if state.get("last_daily_slot") != slot:
-            return True, "reporte diario programado (mañana)", False, slot
-    elif now_arg.hour in (20, 21):
-        slot = f"{today_str}-PM"
-        if state.get("last_daily_slot") != slot:
-            return True, "reporte diario programado (noche)", False, slot
+    is_overnight = (now_arg.hour == 0 and now_arg.minute >= 25) or (1 <= now_arg.hour < 8)
 
     urgent_reason = ""
     main_val = float(main_obs[-1]["valor"]) if main_obs else 0.0
@@ -737,7 +729,7 @@ def should_send_now(
         elif diff >= 0.10:
             urgent_reason = "crecida rápida en Villa Paranacito"
 
-    if not urgent_reason and not (0 <= now_arg.hour < 8):
+    if not urgent_reason and not is_overnight:
         for sid, label in ((3280, "Nueva Palmira"), (52, "San Fernando"), (85, "Buenos Aires")):
             jump = get_station_diff(all_obs.get(sid, []))
             if jump is not None and jump >= 0.25:
@@ -745,16 +737,17 @@ def should_send_now(
                 break
 
     if not urgent_reason and wx.get("strong_sudestada"):
-        if not (0 <= now_arg.hour < 8) or main_val >= 2.00:
+        if not is_overnight or main_val >= 2.00:
             urgent_reason = "pronóstico de sudestada fuerte"
 
-    if not urgent_reason:
-        return False, "chequeo intermedio sin novedades urgentes", False, None
+    if urgent_reason and not is_in_urgent_cooldown(urgent_reason, main_val, state):
+        return True, f"alerta urgente: {urgent_reason}", True
 
-    if is_in_urgent_cooldown(urgent_reason, main_val, state):
-        return False, f"aviso urgente silenciado por cooldown ({urgent_reason})", False, None
+    # Entre las 08:00 y las 00:00 ARG: reporte cada 30 min sin sonido
+    if not is_overnight:
+        return True, "reporte programado (cada 30 min en silencio)", False
 
-    return True, f"alerta urgente: {urgent_reason}", True, None
+    return False, "horario nocturno (00:30–08:00) sin urgencias", False
 
 
 def format_hidraulica_summary(hid: dict | None) -> str:
@@ -877,7 +870,7 @@ def build_message(
     return "\n".join(lines)
 
 
-def send_telegram_message(token: str, chat_id: str, text: str) -> None:
+def send_telegram_message(token: str, chat_id: str, text: str, silent: bool = False) -> None:
     """Envía el mensaje a un chat de Telegram usando la Bot API."""
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     payload = json.dumps(
@@ -886,6 +879,7 @@ def send_telegram_message(token: str, chat_id: str, text: str) -> None:
             "text": text,
             "parse_mode": "HTML",
             "disable_web_page_preview": True,
+            "disable_notification": silent,
         }
     ).encode("utf-8")
 
@@ -1250,7 +1244,7 @@ def main() -> int:
 
     state = load_alert_state()
     force = "--force" in sys.argv or "--dry-run" in sys.argv
-    send_now, reason, is_urgent, daily_slot = should_send_now(main_obs, all_obs, wx, force=force, state=state)
+    send_now, reason, is_urgent = should_send_now(main_obs, all_obs, wx, force=force, state=state)
     message = build_message(main_obs, all_obs, wx, siga=siga, hid=hid, reason=reason)
 
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -1267,11 +1261,12 @@ def main() -> int:
         print(f"Sin envío en este horario ({reason}).")
         return 0
 
+    silent = not is_urgent
     errors = []
     for cid in chat_ids:
         try:
-            send_telegram_message(token, cid, message)
-            print(f"Alerta enviada correctamente a Telegram (chat {cid}).")
+            send_telegram_message(token, cid, message, silent=silent)
+            print(f"Alerta enviada correctamente a Telegram (chat {cid}, silent={silent}).")
         except (urllib.error.URLError, RuntimeError) as exc:
             errors.append(f"chat {cid}: {exc}")
 
@@ -1279,12 +1274,11 @@ def main() -> int:
         print("Errores al enviar a Telegram: " + "; ".join(errors), file=sys.stderr)
         return 1
 
-    if daily_slot or (is_urgent and main_obs):
+    if is_urgent and main_obs:
         save_alert_state(
             state,
-            urgent_reason=reason if is_urgent else None,
-            main_val=float(main_obs[-1]["valor"]) if (is_urgent and main_obs) else None,
-            daily_slot=daily_slot,
+            urgent_reason=reason,
+            main_val=float(main_obs[-1]["valor"]),
         )
 
     return 0
