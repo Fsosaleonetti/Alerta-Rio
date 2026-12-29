@@ -80,25 +80,26 @@ class StationConfig:
     alert: float | None = None
     evacuation: float | None = None
     note: str = ""
+    travel_days: str = ""
 
 
 UPSTREAM_STATIONS: tuple[StationConfig, ...] = (
     # Río Iguazú (cuenca alta)
-    StationConfig(8, "Andresito", "iguazu", alert=10.50, evacuation=13.50),
-    StationConfig(9, "Puerto Iguazú", "iguazu", alert=25.00, evacuation=28.00),
+    StationConfig(8, "Andresito", "iguazu", alert=10.50, evacuation=13.50, travel_days="~19–21 días al Delta"),
+    StationConfig(9, "Puerto Iguazú", "iguazu", alert=25.00, evacuation=28.00, travel_days="~18–20 días al Delta"),
     # Río Paraná (bajada desde el norte)
-    StationConfig(30, "Santa Fe", "parana", alert=5.30, evacuation=5.70),
-    StationConfig(34, "Rosario", "parana", alert=5.00, evacuation=5.25),
-    StationConfig(38, "San Pedro", "parana", alert=3.40, evacuation=3.60),
+    StationConfig(30, "Santa Fe", "parana", alert=5.30, evacuation=5.70, travel_days="~9–11 días al Delta"),
+    StationConfig(34, "Rosario", "parana", alert=5.00, evacuation=5.25, travel_days="~2–4 días al Delta"),
+    StationConfig(38, "San Pedro", "parana", alert=3.40, evacuation=3.60, travel_days="~1–2 días al Delta"),
     StationConfig(45, "Ibicuy", "parana", alert=2.00, evacuation=2.30),
     # Río Uruguay y Represa Salto Grande
-    StationConfig(72, "Paso de los Libres", "uruguay", alert=7.50, evacuation=8.50),
-    StationConfig(74, "Monte Caseros", "uruguay", alert=7.50, evacuation=8.50),
+    StationConfig(72, "Paso de los Libres", "uruguay", alert=7.50, evacuation=8.50, travel_days="~7–8 días al Delta"),
+    StationConfig(74, "Monte Caseros", "uruguay", alert=7.50, evacuation=8.50, travel_days="~5–6 días al Delta"),
     StationConfig(77, "Salto Grande (Embalse)", "uruguay", alert=35.50, evacuation=36.00),
-    StationConfig(78, "Salto Grande (Abajo)", "uruguay", alert=17.30, evacuation=17.80),
-    StationConfig(79, "Concordia", "uruguay", alert=11.00, evacuation=12.50),
-    StationConfig(81, "Concepción del Uruguay", "uruguay", alert=5.30, evacuation=6.30),
-    StationConfig(99, "Gualeguaychú", "uruguay", alert=3.50, evacuation=3.80),
+    StationConfig(78, "Salto Grande (Abajo)", "uruguay", alert=17.30, evacuation=17.80, travel_days="~2–3 días al Delta"),
+    StationConfig(79, "Concordia", "uruguay", alert=11.00, evacuation=12.50, travel_days="~2–3 días al Delta"),
+    StationConfig(81, "Concepción del Uruguay", "uruguay", alert=5.30, evacuation=6.30, travel_days="~1–2 días al Delta"),
+    StationConfig(99, "Gualeguaychú", "uruguay", alert=3.50, evacuation=3.80, travel_days="~1 día al Delta"),
     StationConfig(84, "Boca Gualeguaychú", "uruguay", alert=2.90, evacuation=3.10),
     StationConfig(3280, "Nueva Palmira", "uruguay", note="dato horario"),
     # Afluente cercano
@@ -516,6 +517,8 @@ def get_station_summary(cfg: StationConfig, obs: list[dict]) -> dict:
     dt_str = parse_iso_to_arg(latest["timestart"]).strftime("%d/%m %H:%M hs")
     if cfg.note:
         dt_str = f"{dt_str} • {cfg.note}"
+    if cfg.travel_days:
+        dt_str = f"{dt_str} • ⏱️ {cfg.travel_days}"
 
     return {
         "name": cfg.name,
@@ -627,11 +630,24 @@ def build_plain_summary(
 
     high_up = len(upstream_states["evac"]) + len(upstream_states["alert"])
     if high_up > 0:
+        high_names = set(upstream_states["evac"] + upstream_states["alert"])
+        eta_hints = []
+        if high_names & {"Concordia", "Concepción del Uruguay", "Gualeguaychú", "Boca Gualeguaychú"}:
+            eta_hints.append("por el Uruguay (~1–3 días)")
+        elif high_names & {"Paso de los Libres", "Monte Caseros"}:
+            eta_hints.append("desde el alto Uruguay (~5–8 días)")
+        if high_names & {"Rosario", "San Pedro"}:
+            eta_hints.append("por el Paraná medio/bajo (~2–4 días)")
+        elif "Santa Fe" in high_names:
+            eta_hints.append("desde Santa Fe (~9–11 días)")
+        if high_names & {"Puerto Iguazú", "Andresito"}:
+            eta_hints.append("desde Iguazú (~18–20 días)")
+        eta_text = f" Tiempos estimados de bajada (AFE): {'; '.join(eta_hints)}." if eta_hints else " Esa agua tarda días en bajar hacia el Delta."
         parts.append(
-            f"Aguas arriba hay {high_up} estaciones en alerta/evacuación (Paraná/Uruguay): esa agua tarda días en bajar hacia el Delta."
+            f"Aguas arriba hay {high_up} estaciones en alerta/evacuación.{eta_text}"
         )
     else:
-        parts.append("Las estaciones de arriba (Paraná, Uruguay y Salto Grande) están en valores normales.")
+        parts.append("Las estaciones de arriba (Iguazú, Paraná, Uruguay y Salto Grande) están en valores normales.")
 
     if wx.get("available"):
         if wx["sudestada_risk"]:
@@ -866,7 +882,7 @@ def build_message(
         "🌊 <b>Desembocadura / Río de la Plata (en vivo):</b>",
         *grouped_lines["plata"],
         "",
-        f"<i>Reporte automático: {now_arg} hs (ARG) • Fuentes: Prefectura / INA / INTA SIGA / Hidráulica ER / Open-Meteo\n© 2026 Fabricio Agustín Sosa Leonetti — Consultas o sugerencias por privado.</i>",
+        f"<i>Reporte automático: {now_arg} hs (ARG) • Fuentes: Prefectura / INA / INTA SIGA / Hidráulica ER / AFE-DNOyL / Open-Meteo\n© 2026 Fabricio Agustín Sosa Leonetti — Consultas o sugerencias por privado.</i>",
     ]
     return "\n".join(lines)
 
@@ -1184,7 +1200,7 @@ def build_html_page(
     </section>
 
     <footer>
-      Fuentes oficiales: Prefectura Naval Argentina (en vivo) • Instituto Nacional del Agua (INA) • INTA SIGA (Estación Cerro) • Hidráulica de Entre Ríos • Open-Meteo.<br>
+      Fuentes oficiales: Prefectura Naval Argentina (en vivo) • Instituto Nacional del Agua (INA) • INTA SIGA (Estación Cerro) • Hidráulica de Entre Ríos • AFE / DNOyL (tiempos de onda) • Open-Meteo.<br>
       Colores: 🔴 Alerta o Evacuación • 🟡 Precaución (subiendo) • 🟢 Normal.<br><br>
       <strong>© 2026 Fabricio Agustín Sosa Leonetti. Todos los derechos reservados.</strong><br>
       <span>Uso exclusivamente informativo. Ante emergencias hídricas, seguir siempre las indicaciones oficiales de Prefectura Naval Argentina y Defensa Civil. Prohibida la copia, reproducción o redistribución no autorizada de este sitio o su diseño. Consultas o sugerencias: escribir por privado.</span>
