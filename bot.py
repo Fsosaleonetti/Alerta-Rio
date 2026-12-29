@@ -1025,6 +1025,7 @@ def build_html_page(
   <meta name="referrer" content="no-referrer">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src https://abacus.jasoncameron.dev; base-uri 'none'; form-action 'none';">
   <meta name="author" content="Fabricio Agustín Sosa Leonetti">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🌊</text></svg>">
   <title>Alerta Río — Villa Paranacito</title>
   <style>
     :root {{
