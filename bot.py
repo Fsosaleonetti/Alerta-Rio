@@ -737,7 +737,7 @@ def should_send_now(
         elif diff >= 0.10:
             urgent_reason = "crecida rápida en Villa Paranacito"
 
-    if not urgent_reason:
+    if not urgent_reason and not (0 <= now_arg.hour < 8):
         for sid, label in ((3280, "Nueva Palmira"), (52, "San Fernando"), (85, "Buenos Aires")):
             jump = get_station_diff(all_obs.get(sid, []))
             if jump is not None and jump >= 0.25:
@@ -745,7 +745,8 @@ def should_send_now(
                 break
 
     if not urgent_reason and wx.get("strong_sudestada"):
-        urgent_reason = "pronóstico de sudestada fuerte"
+        if not (0 <= now_arg.hour < 8) or main_val >= 2.00:
+            urgent_reason = "pronóstico de sudestada fuerte"
 
     if not urgent_reason:
         return False, "chequeo intermedio sin novedades urgentes", False, None
