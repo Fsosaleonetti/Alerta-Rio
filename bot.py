@@ -659,16 +659,16 @@ def save_alert_state(
     *,
     urgent_reason: str | None = None,
     main_val: float | None = None,
-    daily_slot: str | None = None,
+    slot: str | None = None,
 ) -> None:
-    """Actualiza el archivo de estado con el último envío diario y/o urgente."""
+    """Actualiza el archivo de estado con el último envío programado y/o urgente."""
     updated = dict(state)
     if urgent_reason is not None and main_val is not None:
         updated["last_urgent_at"] = datetime.now(timezone.utc).isoformat()
         updated["last_reason"] = urgent_reason
         updated["last_level"] = main_val
-    if daily_slot is not None:
-        updated["last_daily_slot"] = daily_slot
+    if slot is not None:
+        updated["last_sent_slot"] = slot
     try:
         STATE_FILE.write_text(json.dumps(updated, indent=2), encoding="utf-8")
     except OSError as exc:
@@ -704,16 +704,15 @@ def should_send_now(
     wx: dict,
     force: bool,
     state: dict,
-) -> tuple[bool, str, bool]:
-    """Devuelve (enviar, motivo, es_urgente). De 08:00 a 00:00 envía cada 30 min en silencio; urgencias suenan siempre."""
+) -> tuple[bool, str, bool, str | None]:
+    """Devuelve (enviar, motivo, es_urgente, slot). De 08:00 a 00:00 envía cada 30 min en silencio; urgencias suenan siempre."""
     if force:
-        return True, "envío manual o forzado", False
-
-    if os.environ.get("GITHUB_EVENT_NAME", "") == "workflow_dispatch":
-        return True, "ejecución manual desde GitHub", False
+        return True, "envío manual o forzado", False, None
 
     now_arg = datetime.now(ARG_TZ)
     is_overnight = (now_arg.hour == 0 and now_arg.minute >= 25) or (1 <= now_arg.hour < 8)
+    slot_min = 0 if now_arg.minute < 30 else 30
+    current_slot = f"{now_arg.strftime('%Y-%m-%d %H')}:{slot_min:02d}"
 
     urgent_reason = ""
     main_val = float(main_obs[-1]["valor"]) if main_obs else 0.0
@@ -741,13 +740,15 @@ def should_send_now(
             urgent_reason = "pronóstico de sudestada fuerte"
 
     if urgent_reason and not is_in_urgent_cooldown(urgent_reason, main_val, state):
-        return True, f"alerta urgente: {urgent_reason}", True
+        return True, f"alerta urgente: {urgent_reason}", True, current_slot
 
-    # Entre las 08:00 y las 00:00 ARG: reporte cada 30 min sin sonido
+    # Entre las 08:00 y las 00:00 ARG: reporte cada 30 min sin sonido (máximo 1 vez por ventana)
     if not is_overnight:
-        return True, "reporte programado (cada 30 min en silencio)", False
+        if state.get("last_sent_slot") == current_slot:
+            return False, f"ya enviado en la ventana {current_slot}", False, None
+        return True, "reporte programado (cada 30 min en silencio)", False, current_slot
 
-    return False, "horario nocturno (00:30–08:00) sin urgencias", False
+    return False, "horario nocturno (00:30–08:00) sin urgencias", False, None
 
 
 def format_hidraulica_summary(hid: dict | None) -> str:
@@ -1244,8 +1245,12 @@ def main() -> int:
         write_html_output(OUTPUT_HTML_PATH, build_html_page(main_obs, all_obs, wx, siga=siga, hid=hid))
 
     state = load_alert_state()
-    force = "--force" in sys.argv or "--dry-run" in sys.argv
-    send_now, reason, is_urgent = should_send_now(main_obs, all_obs, wx, force=force, state=state)
+    force = (
+        "--force" in sys.argv
+        or "--dry-run" in sys.argv
+        or os.environ.get("FORCE_SEND", "").lower() == "true"
+    )
+    send_now, reason, is_urgent, sent_slot = should_send_now(main_obs, all_obs, wx, force=force, state=state)
     message = build_message(main_obs, all_obs, wx, siga=siga, hid=hid, reason=reason)
 
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -1275,11 +1280,12 @@ def main() -> int:
         print("Errores al enviar a Telegram: " + "; ".join(errors), file=sys.stderr)
         return 1
 
-    if is_urgent and main_obs:
+    if sent_slot or (is_urgent and main_obs):
         save_alert_state(
             state,
-            urgent_reason=reason,
-            main_val=float(main_obs[-1]["valor"]),
+            urgent_reason=reason if is_urgent else None,
+            main_val=float(main_obs[-1]["valor"]) if (is_urgent and main_obs) else None,
+            slot=sent_slot,
         )
 
     return 0

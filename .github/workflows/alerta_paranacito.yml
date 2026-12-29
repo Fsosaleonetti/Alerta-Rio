@@ -5,7 +5,13 @@ on:
     # Cada 30 minutos: actualiza la web en GitHub Pages siempre con Prefectura en vivo + INA + clima.
     # En Telegram envía reportes diarios una sola vez a las 08:00 y 20:00 ARG, más avisos urgentes con cooldown de 6 hs.
     - cron: "*/30 * * * *"
-  workflow_dispatch: # Permite ejecutarlo manualmente desde GitHub en cualquier momento
+  workflow_dispatch: # Permite ejecutarlo desde cron-job.org o manualmente desde GitHub
+    inputs:
+      force_send:
+        description: "Forzar envío inmediato a Telegram (incluso de noche)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -42,6 +48,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           GITHUB_EVENT_NAME: ${{ github.event_name }}
+          FORCE_SEND: ${{ inputs.force_send }}
           ALERT_STATE_FILE: .alert_state.json
           OUTPUT_HTML_PATH: _site/index.html
           PNA_ALTURAS_URL: https://alerta-rio-sooty.vercel.app/api/prefectura
