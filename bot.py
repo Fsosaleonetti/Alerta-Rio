@@ -519,7 +519,7 @@ def get_station_summary(cfg: StationConfig, obs: list[dict]) -> dict:
         diff_str = f"{diff:.2f} m"
     else:
         trend_arrow = "➡️"
-        diff_str = "="
+        diff_str = "sin cambios"
 
     state = "normal"
     threshold_text = ""
@@ -797,17 +797,49 @@ def should_send_now(
     return False, "horario nocturno (00:30–08:00) sin urgencias", False, None
 
 
+def clean_hidraulica_names(stations: list[dict]) -> list[tuple[str, float | None]]:
+    """Simplifica nombres de estaciones de Hidráulica manteniendo sufijo solo si hay duplicados."""
+    abbrevs = {
+        "Prefectura": "Pref.",
+        "Puesto Caminero": "P. Caminero",
+        "Comisaría": "Com.",
+        "Destacamento": "Dest.",
+    }
+    parsed: list[tuple[str, str, float | None]] = []
+    base_counts: dict[str, int] = {}
+    for s in stations:
+        raw = str(s.get("name", "")).strip()
+        if " - " in raw:
+            base, suffix = raw.split(" - ", 1)
+            base, suffix = base.strip(), suffix.strip()
+        else:
+            base, suffix = raw, ""
+        base_counts[base] = base_counts.get(base, 0) + 1
+        parsed.append((base, suffix, s.get("mm")))
+
+    result: list[tuple[str, float | None]] = []
+    for base, suffix, mm in parsed:
+        if suffix and base_counts.get(base, 0) > 1:
+            short_suffix = abbrevs.get(suffix, suffix)
+            label = f"{base} ({short_suffix})"
+        else:
+            label = base
+        result.append((label, mm))
+    return result
+
+
 def format_hidraulica_summary(hid: dict | None) -> str:
     """Resume las lluvias registradas hoy en la red de Hidráulica (Islas del Ibicuy)."""
     if not hid or not hid.get("available"):
         return ""
-    valid = [s for s in hid["stations"] if s["mm"] is not None]
+    cleaned = clean_hidraulica_names(hid["stations"])
+    valid = [(name, mm) for name, mm in cleaned if mm is not None]
     if not valid:
-        return "Sin datos cargados hoy en Islas del Ibicuy (Prefectura, Puesto Caminero, Holt Ibicuy, Brazo Largo, Mazaruca)"
-    wet = [s for s in valid if s["mm"] > 0]
+        return "Sin datos cargados hoy en Islas del Ibicuy"
+    wet = [(name, mm) for name, mm in valid if mm > 0]
     if not wet:
-        return "0 mm en Islas del Ibicuy (Prefectura, Puesto Caminero, Holt Ibicuy, Brazo Largo, Mazaruca)"
-    return ", ".join(f"{s['name']}: {s['mm']:.1f} mm" for s in wet)
+        return "0 mm en Islas del Ibicuy"
+    return ", ".join(f"{name}: {mm:.1f} mm" for name, mm in wet)
 
 
 def build_message(
@@ -988,7 +1020,7 @@ def build_html_page(
 
         pct = max(0, min(100, round((current_val / 3.0) * 100)))
         history_html = "".join(
-            f'<div class="chip"><span>{parse_iso_to_arg(o["timestart"]).strftime("%d/%m")}</span>'
+            f'<div class="chip"><span>{parse_iso_to_arg(o["timestart"]).strftime("%d/%m • %H:%M")}</span>'
             f'<strong>{float(o["valor"]):.2f} m</strong></div>'
             for o in main_obs[-4:]
         )
@@ -1026,20 +1058,34 @@ def build_html_page(
     summary = build_plain_summary(current_val, main_diff, upstream_states, wx) if main_obs else "Sin datos oficiales del INA en este momento."
 
     if wx.get("available"):
+        plata_rising = any(
+            (get_station_diff(all_obs.get(sid, [])) or 0.0) >= 0.08
+            for sid in (52, 85)
+        )
+        se_reason_html = ""
         if wx["sudestada_risk"]:
             se_html = '<span class="pill bad">⚠️ Con riesgo de sudestada hoy (viento SE/S)</span>'
+            peak_spd = max(wx["wind_speed"], wx["max_se_speed"])
+            peak_gst = max(wx["wind_gusts"], wx["max_se_gusts"])
+            motivo = f"Viento del {escape(wx['wind_dir'])} hasta {peak_spd:.0f} km/h (ráf. {peak_gst:.0f} km/h)"
+            if plata_rising:
+                motivo += " + Río de la Plata en alza"
+            se_reason_html = f'<div class="sub muted" style="padding-left:0;margin-top:4px">{motivo}.</div>'
         elif wx["sudestada_72h"]:
             se_html = '<span class="pill warn">🟡 Posible viento SE/S en 48–72 hs</span>'
+            motivo = f"Ráfagas previstas del SE/S de hasta {wx['max_se_gusts']:.0f} km/h en 48–72 hs"
+            se_reason_html = f'<div class="sub muted" style="padding-left:0;margin-top:4px">{motivo}.</div>'
         else:
             se_html = '<span class="pill good">🟢 Sin sudestada prevista (3 días)</span>'
 
         weather_html = (
+            f'<div class="sub muted" style="padding-left:0;margin-bottom:8px">Modelo meteorológico (Open-Meteo) — referencia zonal</div>'
             f'<div class="wx-grid">'
             f'  <div><span class="label">Ahora</span><strong>{wx["temp"]:.0f}°C</strong> • Viento {escape(wx["wind_dir"])} {wx["wind_speed"]:.0f} km/h (ráf. {wx["wind_gusts"]:.0f})</div>'
             f'  <div><span class="label">Pronóstico lluvia 24 hs</span><strong>{wx["rain_24h"]:.1f} mm</strong> (prob. {wx["prob_24h"]}%)</div>'
             f'  <div><span class="label">Próximos 3 días</span><strong>{wx["rain_72h"]:.1f} mm</strong> (prob. {wx["prob_72h"]}%)</div>'
             f'</div>'
-            f'<div style="margin-top:10px">{se_html}</div>'
+            f'<div style="margin-top:10px">{se_html}{se_reason_html}</div>'
         )
     else:
         weather_html = '<p class="muted">Sin datos meteorológicos disponibles en este momento.</p>'
@@ -1056,12 +1102,32 @@ def build_html_page(
             f'  <div class="sub muted">Coop. Agrícola Productores del Delta • {escape(siga["time_label"])}</div>'
             f'</div>'
         )
-    hid_txt = format_hidraulica_summary(hid)
-    if hid_txt:
+    if hid and hid.get("available"):
+        max_mm = hid.get("max_mm")
+        if max_mm is None:
+            rain_cls = ""
+            max_badge = "s/d"
+        elif max_mm >= 60:
+            rain_cls = "bad"
+            max_badge = f"Máx. {max_mm:.1f} mm"
+        elif max_mm >= 25:
+            rain_cls = "warn"
+            max_badge = f"Máx. {max_mm:.1f} mm"
+        else:
+            rain_cls = "good"
+            max_badge = f"Máx. {max_mm:.1f} mm" if max_mm > 0 else "0.0 mm"
+
+        rain_items = "".join(
+            f'<div class="rain-item"><span>{escape(name)}</span>'
+            f'<strong>{f"{mm:.1f} mm" if mm is not None else "s/d"}</strong></div>'
+            for name, mm in clean_hidraulica_names(hid["stations"])
+        )
         local_sensors.append(
-            f'<div class="station">'
-            f'  <div class="station-top"><span class="station-name">💧 Red Pluviométrica (Hidráulica Entre Ríos)</span></div>'
-            f'  <div class="sub">{escape(hid_txt)}</div>'
+            f'<div class="station {rain_cls}">'
+            f'  <div class="station-top"><span class="station-name">💧 Red Pluviométrica (Hidráulica ER)</span>'
+            f'  <span class="station-val">{escape(max_badge)}</span></div>'
+            f'  <div class="rain-grid">{rain_items}</div>'
+            f'  <div class="sub muted">Registros diarios de Islas del Ibicuy (Prefectura / Comisaría / Destacamento)</div>'
             f'</div>'
         )
     if local_sensors:
@@ -1155,6 +1221,9 @@ def build_html_page(
     .sub {{ font-size: 0.83rem; margin-top: 2px; padding-left: 4px; }}
     .muted {{ color: var(--muted); }}
     .wx-grid {{ display: grid; gap: 6px; font-size: 0.93rem; }}
+    .rain-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 6px 12px; margin-top: 8px; font-size: 0.85rem; }}
+    .rain-item {{ display: flex; justify-content: space-between; gap: 8px; padding: 4px 8px; border-radius: 6px; background: var(--card); border: 1px solid var(--border); }}
+    .rain-item span {{ color: var(--muted); }}
     .label {{ color: var(--muted); margin-right: 6px; }}
     .cta {{
       display: block; text-align: center; text-decoration: none; font-weight: 700;
