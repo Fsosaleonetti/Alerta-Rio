@@ -567,17 +567,17 @@ def get_station_summary(cfg: StationConfig, obs: list[dict]) -> dict:
 
 
 def format_station_line(cfg: StationConfig, obs: list[dict]) -> tuple[str, str]:
-    """Formatea una estación en renglones limpios: primero estado/nombre/altura, abajo umbral y fecha."""
+    """Formatea una estación para Telegram de forma limpia y sin amontonar texto."""
     info = get_station_summary(cfg, obs)
     if not info["available"]:
-        return f"⚪ <b>{escape(cfg.name)}</b>: sin datos recientes", "nodata"
+        return f"⚪ <b>{escape(cfg.name)}</b>: sin datos", "nodata"
 
     diff_paren = f" ({info['diff_str'].replace(' m', '')})"
-    lines = [f"{info['color']}{info['arrow']} <b>{escape(info['name'])}</b>: <code>{info['val_str']}</code>{diff_paren}"]
-    if info["threshold_text"]:
-        lines.append(f"   <i>↳ {escape(info['threshold_text'])}</i>")
-    lines.append(f"   <i>↳ {escape(info['dt_str'])}</i>")
-    return "\n".join(lines), info["state"]
+    head = f"{info['color']}{info['arrow']} <b>{escape(info['name'])}</b>: <code>{info['val_str']}</code>{diff_paren}"
+    if info["state"] in ("evac", "alert") or info["color_class"] == "warn":
+        detail_parts = [p for p in (info["threshold_text"], info["dt_str"]) if p]
+        return f"{head}\n   <i>↳ {escape(' • '.join(detail_parts))}</i>", info["state"]
+    return f"{head} — <i>{escape(info['dt_str'])}</i>", info["state"]
 
 
 def estimate_surge_risk(
@@ -948,20 +948,20 @@ def build_message(
         "",
         *weather_block,
         "",
-        "🌊 <b>Desembocadura / Río de la Plata (en vivo):</b>",
-        *grouped_lines["plata"],
+        "🌲 <b>Río Iguazú (cuenca alta):</b>",
+        *grouped_lines["iguazu"],
         "",
         "🛰️ <b>Río Paraná (bajada desde el norte):</b>",
         *grouped_lines["parana"],
         "",
-        "🌿 <b>Afluente cercano (Río Gualeguay):</b>",
-        *grouped_lines["tributary"],
-        "",
         "🏞️ <b>Río Uruguay y Represa Salto Grande:</b>",
         *grouped_lines["uruguay"],
         "",
-        "🌲 <b>Río Iguazú (cuenca alta):</b>",
-        *grouped_lines["iguazu"],
+        "🌿 <b>Afluente cercano (Río Gualeguay):</b>",
+        *grouped_lines["tributary"],
+        "",
+        "🌊 <b>Desembocadura / Río de la Plata (en vivo):</b>",
+        *grouped_lines["plata"],
         "",
         "<i>Colores: 🔴 Alerta/Evac. • 🟡 Subiendo • 🟢 Normal • ⚪ Sin datos</i>",
         f"<i>Reporte automático: {now_arg} hs (ARG) • Fuentes: Prefectura / INA / INTA SIGA / Hidráulica ER / DNOyL / Open-Meteo\n© 2026 Fabricio Agustín Sosa Leonetti — Consultas o sugerencias por privado.</i>",
@@ -1242,11 +1242,7 @@ def build_html_page(
     .pill.bad {{ background: var(--bad-bg); color: var(--bad-fg); }}
     .pill.info {{ background: var(--info-bg); color: var(--info-fg); }}
     .bar {{ height: 10px; background: var(--surface); border: 1px solid var(--border); border-radius: 999px; overflow: hidden; margin: 12px 0 6px; }}
-    .bar-fill {{ height: 100%; background: var(--good); transition: width .3s; }}
-    .bar-fill.warn {{ background: var(--warn); }}
-    .bar-fill.bad {{ background: var(--bad); }}
-    .bar-fill.info {{ background: var(--accent); }}
-    .bar-fill.nodata {{ background: var(--muted); }}
+    .bar-fill {{ width: 100%; height: 100%; background: linear-gradient(90deg, var(--good) 0%, var(--good) 76.67%, var(--warn) 76.67%, var(--warn) 86.67%, var(--bad) 86.67%, var(--bad) 100%); transition: clip-path .3s; }}
     .bar-labels {{ display: flex; justify-content: space-between; font-size: 0.78rem; color: var(--muted); }}
     .summary {{ margin: 12px 0 0; font-size: 0.96rem; }}
     .chips {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 10px; }}
@@ -1304,6 +1300,7 @@ def build_html_page(
       <div class="header-meta">
         <span class="dev-badge">👁️ Visitas: <span id="visitCount">...</span></span>
         <button type="button" id="themeToggle" class="theme-btn" aria-pressed="false">🌙 Modo oscuro</button>
+        <span class="dev-badge">Desarrollado por Fabricio Agustín Sosa Leonetti</span>
       </div>
     </header>
 
@@ -1311,7 +1308,7 @@ def build_html_page(
       <div class="pill {status_class}">{escape(status_text)}</div>
       <div class="hero-val">{current_val:.2f} m</div>
       <div><strong>{escape(trend_text)}</strong> • <span class="muted">Dato oficial: {escape(latest_dt_str)}</span></div>
-      <div class="bar"><div class="bar-fill {status_class}" style="width:{pct}%"></div></div>
+      <div class="bar"><div class="bar-fill" style="clip-path:inset(0 {100 - pct}% 0 0 round 999px)"></div></div>
       <div class="bar-labels"><span>0 m</span><span>Alerta 2,30 m</span><span>Evac. 2,60 m</span><span>3,00 m</span></div>
       <div style="margin-top:12px">
         <strong>🧭 Riesgo de repunte (24–72 hs):</strong> {risk_badge}
@@ -1327,8 +1324,8 @@ def build_html_page(
     </section>
 
     <section class="card">
-      <h2>🌊 Desembocadura / Río de la Plata (en vivo)</h2>
-      {"".join(grouped_cards["plata"])}
+      <h2>🌲 Río Iguazú (cuenca alta)</h2>
+      {"".join(grouped_cards["iguazu"])}
     </section>
 
     <section class="card">
@@ -1337,18 +1334,18 @@ def build_html_page(
     </section>
 
     <section class="card">
-      <h2>🌿 Afluente cercano (Río Gualeguay)</h2>
-      {"".join(grouped_cards["tributary"])}
-    </section>
-
-    <section class="card">
       <h2>🏞️ Río Uruguay y Represa Salto Grande</h2>
       {"".join(grouped_cards["uruguay"])}
     </section>
 
     <section class="card">
-      <h2>🌲 Río Iguazú (cuenca alta)</h2>
-      {"".join(grouped_cards["iguazu"])}
+      <h2>🌿 Afluente cercano (Río Gualeguay)</h2>
+      {"".join(grouped_cards["tributary"])}
+    </section>
+
+    <section class="card">
+      <h2>🌊 Desembocadura / Río de la Plata (en vivo)</h2>
+      {"".join(grouped_cards["plata"])}
     </section>
 
     <section class="card" style="text-align:center">
