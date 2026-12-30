@@ -1,3 +1,4 @@
+import http.client
 import json
 import os
 import re
@@ -165,7 +166,7 @@ def fetch_prefectura_live() -> dict[int, list[dict]]:
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
             html = resp.read().decode("utf-8", errors="replace")
-    except (urllib.error.URLError, TimeoutError) as exc:
+    except (urllib.error.URLError, TimeoutError, http.client.HTTPException) as exc:
         print(f"Aviso: no se pudo leer Prefectura en vivo: {exc}", file=sys.stderr)
         return {}
 
@@ -292,7 +293,7 @@ def fetch_siga_inta() -> dict | None:
             "rain_today": rain_today,
             "time_label": time_label,
         }
-    except (urllib.error.URLError, TimeoutError, ValueError, KeyError, json.JSONDecodeError) as exc:
+    except (urllib.error.URLError, TimeoutError, http.client.HTTPException, ValueError, KeyError, json.JSONDecodeError) as exc:
         print(f"Aviso: no se pudo leer SIGA INTA (694): {exc}", file=sys.stderr)
         return None
 
@@ -325,7 +326,7 @@ def fetch_hidraulica_rain() -> dict | None:
             "stations": stations,
             "max_mm": max(valid_mms) if valid_mms else None,
         }
-    except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
+    except (urllib.error.URLError, TimeoutError, http.client.HTTPException, ValueError, json.JSONDecodeError) as exc:
         print(f"Aviso: no se pudo leer Hidráulica Entre Ríos: {exc}", file=sys.stderr)
         return None
 
@@ -344,7 +345,7 @@ def fetch_weather() -> dict | None:
     )
     try:
         return http_get_json(f"{OPEN_METEO_URL}?{params}", timeout=12)
-    except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
+    except (urllib.error.URLError, TimeoutError, http.client.HTTPException, ValueError, json.JSONDecodeError) as exc:
         print(f"Aviso: no se pudo leer clima de Open-Meteo: {exc}", file=sys.stderr)
         return None
 
@@ -649,14 +650,20 @@ def build_plain_summary(
     elif main_val >= ALERT_LEVEL:
         faltan = EVACUATION_LEVEL - main_val
         parts.append(f"El río está en nivel de alerta, a {faltan:.2f} m del nivel de evacuación.")
+    elif main_val <= LOW_WATER_LEVEL:
+        parts.append(f"El nivel en Villa Paranacito está en aguas bajas (≤ {LOW_WATER_LEVEL:.2f} m).")
     else:
         faltan = ALERT_LEVEL - main_val
         parts.append(f"El nivel en Villa Paranacito está normal (a {faltan:.2f} m del nivel de alerta).")
 
     if main_diff is not None and main_diff >= 0.05:
-        parts.append("Viene subiendo respecto al registro anterior.")
+        parts.append(f"Viene subiendo (+{main_diff:.2f} m respecto al registro anterior).")
+    elif main_diff is not None and main_diff > 0.005:
+        parts.append(f"Leve repunte (+{main_diff:.2f} m respecto al registro anterior).")
     elif main_diff is not None and main_diff <= -0.05:
-        parts.append("Viene bajando respecto al registro anterior.")
+        parts.append(f"Viene bajando ({main_diff:.2f} m respecto al registro anterior).")
+    elif main_diff is not None and main_diff < -0.005:
+        parts.append(f"Leve descenso ({main_diff:.2f} m respecto al registro anterior).")
 
     high_up = len(upstream_states["evac"]) + len(upstream_states["alert"])
     if high_up > 0:
@@ -672,7 +679,7 @@ def build_plain_summary(
             eta_hints.append("desde Santa Fe (~9–11 días)")
         if high_names & {"Puerto Iguazú", "Andresito"}:
             eta_hints.append("desde Iguazú (~18–20 días)")
-        eta_text = f" Tiempos estimados de bajada (AFE): {'; '.join(eta_hints)}." if eta_hints else " Esa agua tarda días en bajar hacia el Delta."
+        eta_text = f" Tiempos estimados de bajada: {'; '.join(eta_hints)}." if eta_hints else " Esa agua tarda días en bajar hacia el Delta."
         parts.append(
             f"Aguas arriba hay {high_up} estaciones en alerta/evacuación.{eta_text}"
         )
@@ -741,7 +748,7 @@ def is_in_urgent_cooldown(reason: str, main_val: float, state: dict) -> bool:
     if crossed_evac or jumped_more:
         return False
 
-    return state.get("last_reason") == reason or elapsed < timedelta(hours=URGENT_COOLDOWN_HOURS)
+    return True
 
 
 def should_send_now(
@@ -886,10 +893,19 @@ def build_message(
     summary = build_plain_summary(current_val, main_diff, upstream_states, wx)
 
     if wx.get("available"):
+        plata_rising = any(
+            (get_station_diff(all_obs.get(sid, [])) or 0.0) >= 0.08
+            for sid in (52, 85)
+        )
         if wx["sudestada_risk"]:
-            se_note = "⚠️ <b>Con riesgo de sudestada hoy</b> (viento SE/S)"
+            peak_spd = max(wx["wind_speed"], wx["max_se_speed"])
+            peak_gst = max(wx["wind_gusts"], wx["max_se_gusts"])
+            motivo = f"viento {wx['wind_dir']} hasta {peak_spd:.0f} km/h, ráf. {peak_gst:.0f} km/h"
+            if plata_rising:
+                motivo += " + Río de la Plata en alza"
+            se_note = f"⚠️ <b>Con riesgo de sudestada</b> ({escape(motivo)})"
         elif wx["sudestada_72h"]:
-            se_note = "🟡 <b>Posible viento SE/S en 48–72 hs</b>"
+            se_note = f"🟡 <b>Posible viento SE/S en 48–72 hs</b> (ráf. hasta {wx['max_se_gusts']:.0f} km/h)"
         else:
             se_note = "🟢 Sin sudestada prevista en los próximos 3 días"
 
@@ -932,49 +948,73 @@ def build_message(
         "",
         *weather_block,
         "",
+        "🌊 <b>Desembocadura / Río de la Plata (en vivo):</b>",
+        *grouped_lines["plata"],
+        "",
         "🛰️ <b>Río Paraná (bajada desde el norte):</b>",
         *grouped_lines["parana"],
-        "",
-        "🌲 <b>Río Iguazú (cuenca alta):</b>",
-        *grouped_lines["iguazu"],
-        "",
-        "🏞️ <b>Río Uruguay y Represa Salto Grande:</b>",
-        *grouped_lines["uruguay"],
         "",
         "🌿 <b>Afluente cercano (Río Gualeguay):</b>",
         *grouped_lines["tributary"],
         "",
-        "🌊 <b>Desembocadura / Río de la Plata (en vivo):</b>",
-        *grouped_lines["plata"],
+        "🏞️ <b>Río Uruguay y Represa Salto Grande:</b>",
+        *grouped_lines["uruguay"],
         "",
-        f"<i>Reporte automático: {now_arg} hs (ARG) • Fuentes: Prefectura / INA / INTA SIGA / Hidráulica ER / AFE-DNOyL / Open-Meteo\n© 2026 Fabricio Agustín Sosa Leonetti — Consultas o sugerencias por privado.</i>",
+        "🌲 <b>Río Iguazú (cuenca alta):</b>",
+        *grouped_lines["iguazu"],
+        "",
+        "<i>Colores: 🔴 Alerta/Evac. • 🟡 Subiendo • 🟢 Normal • ⚪ Sin datos</i>",
+        f"<i>Reporte automático: {now_arg} hs (ARG) • Fuentes: Prefectura / INA / INTA SIGA / Hidráulica ER / DNOyL / Open-Meteo\n© 2026 Fabricio Agustín Sosa Leonetti — Consultas o sugerencias por privado.</i>",
     ]
     return "\n".join(lines)
+
+
+def split_telegram_message(text: str, limit: int = 4096) -> list[str]:
+    """Divide mensajes que superen el límite de 4096 caracteres de Telegram respetando saltos de línea."""
+    if len(text) <= limit:
+        return [text]
+    chunks: list[str] = []
+    current = ""
+    for line in text.split("\n"):
+        candidate = f"{current}\n{line}" if current else line
+        if len(candidate) <= limit:
+            current = candidate
+        else:
+            if current:
+                chunks.append(current)
+            while len(line) > limit:
+                chunks.append(line[:limit])
+                line = line[limit:]
+            current = line
+    if current:
+        chunks.append(current)
+    return chunks
 
 
 def send_telegram_message(token: str, chat_id: str, text: str, silent: bool = False) -> None:
     """Envía el mensaje a un chat de Telegram usando la Bot API."""
     url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = json.dumps(
-        {
-            "chat_id": chat_id,
-            "text": text,
-            "parse_mode": "HTML",
-            "disable_web_page_preview": True,
-            "disable_notification": silent,
-        }
-    ).encode("utf-8")
+    for part in split_telegram_message(text):
+        payload = json.dumps(
+            {
+                "chat_id": chat_id,
+                "text": part,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+                "disable_notification": silent,
+            }
+        ).encode("utf-8")
 
-    req = urllib.request.Request(
-        url,
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        result = json.loads(resp.read().decode("utf-8"))
-        if not result.get("ok"):
-            raise RuntimeError(f"Error de Telegram API para chat {chat_id}: {result}")
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            result = json.loads(resp.read().decode("utf-8"))
+            if not result.get("ok"):
+                raise RuntimeError(f"Error de Telegram API para chat {chat_id}: {result}")
 
 
 def parse_chat_ids(raw: str) -> list[str]:
@@ -1031,7 +1071,7 @@ def build_html_page(
         status_class, status_text = "nodata", "Sin datos del INA"
         trend_text = "—"
         pct = 0
-        history_html = '<div class="muted">Sin registros recientes</div>'
+        history_html = '<div class="muted" style="grid-column:1/-1">Sin registros recientes</div>'
 
     grouped_cards: dict[str, list[str]] = {"iguazu": [], "parana": [], "uruguay": [], "tributary": [], "plata": []}
     upstream_states: dict[str, list[str]] = {"evac": [], "alert": [], "normal": [], "nodata": []}
@@ -1185,11 +1225,14 @@ def build_html_page(
       border: 1px solid var(--border); background: var(--card); color: var(--text);
       padding: 6px 12px; border-radius: 999px; font-size: 0.84rem; font-weight: 600; cursor: pointer;
     }}
+    .theme-btn:focus-visible, .cta:focus-visible {{
+      outline: 2px solid var(--accent); outline-offset: 2px;
+    }}
     .card {{
       background: var(--card); border: 1px solid var(--border);
       border-radius: 14px; padding: 16px; margin-bottom: 14px;
     }}
-    .hero-val {{ font-size: 2.6rem; font-weight: 800; letter-spacing: -1px; margin: 4px 0; }}
+    .hero-val {{ font-size: 2.6rem; font-weight: 800; letter-spacing: -1px; line-height: 1.1; margin: 4px 0; }}
     .pill {{
       display: inline-block; padding: 4px 10px; border-radius: 999px;
       font-weight: 600; font-size: 0.88rem; background: var(--pill-bg);
@@ -1199,7 +1242,11 @@ def build_html_page(
     .pill.bad {{ background: var(--bad-bg); color: var(--bad-fg); }}
     .pill.info {{ background: var(--info-bg); color: var(--info-fg); }}
     .bar {{ height: 10px; background: var(--surface); border: 1px solid var(--border); border-radius: 999px; overflow: hidden; margin: 12px 0 6px; }}
-    .bar-fill {{ height: 100%; background: linear-gradient(90deg, var(--good), var(--warn) 76%, var(--bad) 87%); }}
+    .bar-fill {{ height: 100%; background: var(--good); transition: width .3s; }}
+    .bar-fill.warn {{ background: var(--warn); }}
+    .bar-fill.bad {{ background: var(--bad); }}
+    .bar-fill.info {{ background: var(--accent); }}
+    .bar-fill.nodata {{ background: var(--muted); }}
     .bar-labels {{ display: flex; justify-content: space-between; font-size: 0.78rem; color: var(--muted); }}
     .summary {{ margin: 12px 0 0; font-size: 0.96rem; }}
     .chips {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 10px; }}
@@ -1221,21 +1268,31 @@ def build_html_page(
     .sub {{ font-size: 0.83rem; margin-top: 2px; padding-left: 4px; }}
     .muted {{ color: var(--muted); }}
     .wx-grid {{ display: grid; gap: 6px; font-size: 0.93rem; }}
-    .rain-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 6px 12px; margin-top: 8px; font-size: 0.85rem; }}
-    .rain-item {{ display: flex; justify-content: space-between; gap: 8px; padding: 4px 8px; border-radius: 6px; background: var(--card); border: 1px solid var(--border); }}
+    .rain-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 6px 10px; margin-top: 8px; font-size: 0.85rem; }}
+    .rain-item {{ display: flex; justify-content: space-between; gap: 8px; padding: 4px 8px; border-radius: 6px; background: var(--card); }}
     .rain-item span {{ color: var(--muted); }}
     .label {{ color: var(--muted); margin-right: 6px; }}
     .cta {{
       display: block; text-align: center; text-decoration: none; font-weight: 700;
-      background: #0284c7; color: #fff; padding: 12px 16px; border-radius: 12px; margin-top: 8px;
+      background: #0369a1; color: #fff; padding: 12px 16px; border-radius: 12px; margin-top: 8px;
     }}
+    .cta:hover {{ filter: brightness(1.08); }}
     footer {{ text-align: center; color: var(--muted); font-size: 0.8rem; margin: 16px 0 8px; }}
+    @media (max-width: 480px) {{
+      body {{ padding: 10px; }}
+      .card {{ padding: 12px; }}
+      .chips {{ grid-template-columns: repeat(2, 1fr); }}
+    }}
   </style>
   <script>
     (function() {{
-      if (localStorage.getItem("theme") === "dark") {{
-        document.documentElement.setAttribute("data-theme", "dark");
-      }}
+      try {{
+        var saved = localStorage.getItem("theme");
+        var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        if (saved === "dark" || (saved === null && prefersDark)) {{
+          document.documentElement.setAttribute("data-theme", "dark");
+        }}
+      }} catch (e) {{}}
     }})();
   </script>
 </head>
@@ -1246,8 +1303,7 @@ def build_html_page(
       <p>Actualizado: {escape(now_arg)} (ARG)</p>
       <div class="header-meta">
         <span class="dev-badge">👁️ Visitas: <span id="visitCount">...</span></span>
-        <button type="button" id="themeToggle" class="theme-btn">🌙 Modo oscuro</button>
-        <span class="dev-badge">Desarrollado por Fabricio Agustín Sosa Leonetti</span>
+        <button type="button" id="themeToggle" class="theme-btn" aria-pressed="false">🌙 Modo oscuro</button>
       </div>
     </header>
 
@@ -1255,8 +1311,8 @@ def build_html_page(
       <div class="pill {status_class}">{escape(status_text)}</div>
       <div class="hero-val">{current_val:.2f} m</div>
       <div><strong>{escape(trend_text)}</strong> • <span class="muted">Dato oficial: {escape(latest_dt_str)}</span></div>
-      <div class="bar"><div class="bar-fill" style="width:{pct}%"></div></div>
-      <div class="bar-labels"><span>0 m</span><span>Alerta 2,30 m</span><span>Evac. 2,60 m</span></div>
+      <div class="bar"><div class="bar-fill {status_class}" style="width:{pct}%"></div></div>
+      <div class="bar-labels"><span>0 m</span><span>Alerta 2,30 m</span><span>Evac. 2,60 m</span><span>3,00 m</span></div>
       <div style="margin-top:12px">
         <strong>🧭 Riesgo de repunte (24–72 hs):</strong> {risk_badge}
         <div class="sub muted">{escape(risk_detail)}</div>
@@ -1271,18 +1327,13 @@ def build_html_page(
     </section>
 
     <section class="card">
+      <h2>🌊 Desembocadura / Río de la Plata (en vivo)</h2>
+      {"".join(grouped_cards["plata"])}
+    </section>
+
+    <section class="card">
       <h2>🛰️ Río Paraná (bajada desde el norte)</h2>
       {"".join(grouped_cards["parana"])}
-    </section>
-
-    <section class="card">
-      <h2>🌲 Río Iguazú (cuenca alta)</h2>
-      {"".join(grouped_cards["iguazu"])}
-    </section>
-
-    <section class="card">
-      <h2>🏞️ Río Uruguay y Represa Salto Grande</h2>
-      {"".join(grouped_cards["uruguay"])}
     </section>
 
     <section class="card">
@@ -1291,18 +1342,23 @@ def build_html_page(
     </section>
 
     <section class="card">
-      <h2>🌊 Desembocadura / Río de la Plata (en vivo)</h2>
-      {"".join(grouped_cards["plata"])}
+      <h2>🏞️ Río Uruguay y Represa Salto Grande</h2>
+      {"".join(grouped_cards["uruguay"])}
+    </section>
+
+    <section class="card">
+      <h2>🌲 Río Iguazú (cuenca alta)</h2>
+      {"".join(grouped_cards["iguazu"])}
     </section>
 
     <section class="card" style="text-align:center">
       <div><strong>¿Querés recibir las alertas automáticas en tu celular?</strong></div>
-      <div class="muted" style="font-size:0.88rem;margin:4px 0 8px">Canal gratuito y de solo lectura en Telegram (08:00 y 20:00 hs + avisos urgentes).</div>
+      <div class="muted" style="font-size:0.88rem;margin:4px 0 8px">Canal gratuito y de solo lectura en Telegram (reportes cada 30 min de 08:00 a 00:00 hs + avisos urgentes).</div>
       <a class="cta" href="{TELEGRAM_CHANNEL_URL}" target="_blank" rel="noopener">📲 Unirse al canal @Alertas_Villa_Paranacito</a>
     </section>
 
     <footer>
-      Fuentes oficiales: Prefectura Naval Argentina (en vivo) • Instituto Nacional del Agua (INA) • INTA SIGA (Estación Cerro) • Hidráulica de Entre Ríos • AFE / DNOyL (tiempos de onda) • Open-Meteo.<br>
+      Fuentes oficiales: Prefectura Naval Argentina (en vivo) • Instituto Nacional del Agua (INA) • INTA SIGA (Estación Cerro) • Hidráulica de Entre Ríos • DNOyL (tiempos de onda) • Open-Meteo.<br>
       Colores: 🔴 Alerta o Evacuación • 🟡 Precaución (subiendo) • 🟢 Normal.<br><br>
       <strong>© 2026 Fabricio Agustín Sosa Leonetti. Todos los derechos reservados.</strong><br>
       <span>Uso exclusivamente informativo. Ante emergencias hídricas, seguir siempre las indicaciones oficiales de Prefectura Naval Argentina y Defensa Civil. Prohibida la copia, reproducción o redistribución no autorizada de este sitio o su diseño. Consultas o sugerencias: escribir por privado.</span>
@@ -1314,29 +1370,36 @@ def build_html_page(
       function sync() {{
         var dark = document.documentElement.getAttribute("data-theme") === "dark";
         btn.textContent = dark ? "☀️ Modo claro" : "🌙 Modo oscuro";
+        btn.setAttribute("aria-pressed", String(dark));
       }}
       btn.addEventListener("click", function() {{
         var dark = document.documentElement.getAttribute("data-theme") === "dark";
         if (dark) {{
           document.documentElement.removeAttribute("data-theme");
-          localStorage.setItem("theme", "light");
+          try {{ localStorage.setItem("theme", "light"); }} catch (e) {{}}
         }} else {{
           document.documentElement.setAttribute("data-theme", "dark");
-          localStorage.setItem("theme", "dark");
+          try {{ localStorage.setItem("theme", "dark"); }} catch (e) {{}}
         }}
         sync();
       }});
       sync();
 
-      fetch("https://abacus.jasoncameron.dev/hit/fsosaleonetti-alerta-rio-v1/visitas")
-        .then(function(r) {{ return r.json(); }})
+      var ctrl = window.AbortController ? new AbortController() : null;
+      var tid = ctrl ? setTimeout(function() {{ ctrl.abort(); }}, 4000) : null;
+      fetch("https://abacus.jasoncameron.dev/hit/fsosaleonetti-alerta-rio-v1/visitas", ctrl ? {{ signal: ctrl.signal }} : undefined)
+        .then(function(r) {{
+          if (!r.ok) throw new Error("HTTP " + r.status);
+          return r.json();
+        }})
         .then(function(d) {{
-          if (d && typeof d.value === "number") {{
-            document.getElementById("visitCount").textContent = String(50 + d.value);
-          }}
+          document.getElementById("visitCount").textContent = (d && typeof d.value === "number") ? String(50 + d.value) : "51+";
         }})
         .catch(function() {{
           document.getElementById("visitCount").textContent = "51+";
+        }})
+        .finally(function() {{
+          if (tid) clearTimeout(tid);
         }});
     }})();
   </script>
@@ -1391,18 +1454,18 @@ def main() -> int:
         try:
             send_telegram_message(token, cid, message, silent=silent)
             print(f"Alerta enviada correctamente a Telegram (chat {cid}, silent={silent}).")
-        except (urllib.error.URLError, RuntimeError) as exc:
+        except (urllib.error.URLError, TimeoutError, http.client.HTTPException, json.JSONDecodeError, RuntimeError) as exc:
             errors.append(f"chat {cid}: {exc}")
 
     if errors:
         print("Errores al enviar a Telegram: " + "; ".join(errors), file=sys.stderr)
         return 1
 
-    if sent_slot or (is_urgent and main_obs):
+    if sent_slot or is_urgent:
         save_alert_state(
             state,
             urgent_reason=reason if is_urgent else None,
-            main_val=float(main_obs[-1]["valor"]) if (is_urgent and main_obs) else None,
+            main_val=(float(main_obs[-1]["valor"]) if main_obs else 0.0) if is_urgent else None,
             slot=sent_slot,
         )
 

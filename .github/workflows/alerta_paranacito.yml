@@ -3,7 +3,7 @@ name: Alerta Río Villa Paranacito
 on:
   schedule:
     # Cada 30 minutos: actualiza la web en GitHub Pages siempre con Prefectura en vivo + INA + clima.
-    # En Telegram envía reportes diarios una sola vez a las 08:00 y 20:00 ARG, más avisos urgentes con cooldown de 6 hs.
+    # En Telegram envía reportes cada 30 min (08:00 a 00:00 ARG) en silencio, más avisos urgentes con cooldown de 6 hs.
     - cron: "*/30 * * * *"
   workflow_dispatch: # Permite ejecutarlo desde cron-job.org o manualmente desde GitHub
     inputs:
@@ -15,8 +15,6 @@ on:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: pages
@@ -65,6 +63,9 @@ jobs:
   deploy-pages:
     needs: send-alert
     runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
