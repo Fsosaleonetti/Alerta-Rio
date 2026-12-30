@@ -17,7 +17,9 @@ PNA_ALTURAS_URL = os.environ.get(
     "PNA_ALTURAS_URL",
     "https://contenidosweb.prefecturanaval.gob.ar/alturas/",
 ).strip()
-SIGA_INTA_URL = "https://siga.inta.gob.ar/qn3aB2PxJG3KUa2m.php?param_type=datohorario&param_value=694"
+SIGA_INTA_URL = "https://siga.inta.gob.ar/iFFDPi6xS1YPoheV.php?param_type=datohorario&param_value=694"
+SIGA_URLSERVER_JS = "https://siga.inta.gob.ar/js/urlserver.js"
+SIGA_STATION_ID = "694"
 HIDRAULICA_RAIN_URL = "https://www.hidraulica.gob.ar/redpluv/ajax.get.precipitaciones.json.php"
 HIDRAULICA_STATION_CODES = ("163", "183", "160", "161", "162")
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
@@ -249,10 +251,33 @@ def fetch_all_stations() -> tuple[list[dict], dict[int, list[dict]]]:
     return results.get(MAIN_STATION_ID, []), results
 
 
+def resolve_siga_inta_url() -> str | None:
+    """Obtiene la URL vigente de datohorario desde urlserver.js de SIGA INTA."""
+    req = urllib.request.Request(
+        SIGA_URLSERVER_JS,
+        headers={"User-Agent": "ParanacitoAlertBot/2.1"},
+    )
+    with urllib.request.urlopen(req, timeout=12) as resp:
+        js = resp.read().decode("utf-8", errors="replace")
+    m = re.search(r"^var\s+URL_MYSQL_DATO_HORARIO\s*=\s*['\"]([^'\"]+)['\"]", js, re.MULTILINE)
+    if not m:
+        return None
+    endpoint = m.group(1).lstrip("/")
+    return f"https://siga.inta.gob.ar/{endpoint}{SIGA_STATION_ID}"
+
+
 def fetch_siga_inta() -> dict | None:
     """Consulta la estación automática SIGA INTA en Villa Paranacito (id 694, Cerro / Coop. Delta)."""
     try:
-        rows = http_get_json(SIGA_INTA_URL, timeout=12)
+        try:
+            rows = http_get_json(SIGA_INTA_URL, timeout=12)
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                raise
+            resolved_url = resolve_siga_inta_url()
+            if not resolved_url or resolved_url == SIGA_INTA_URL:
+                raise
+            rows = http_get_json(resolved_url, timeout=12)
         if not isinstance(rows, list) or not rows:
             return None
         latest = rows[-1]
@@ -283,17 +308,22 @@ def fetch_hidraulica_rain() -> dict | None:
             item = data.get(code)
             if not isinstance(item, dict):
                 continue
-            try:
-                mm = float(str(item.get("lluvia", "0")).replace(",", "."))
-            except ValueError:
-                mm = 0.0
+            raw_rain = item.get("lluvia")
+            if raw_rain is None or str(raw_rain).strip() == "":
+                mm: float | None = None
+            else:
+                try:
+                    mm = float(str(raw_rain).replace(",", "."))
+                except ValueError:
+                    mm = None
             stations.append({"name": str(item.get("nombre", code)), "mm": mm})
         if not stations:
             return None
+        valid_mms = [s["mm"] for s in stations if s["mm"] is not None]
         return {
             "available": True,
             "stations": stations,
-            "max_mm": max(s["mm"] for s in stations),
+            "max_mm": max(valid_mms) if valid_mms else None,
         }
     except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
         print(f"Aviso: no se pudo leer Hidráulica Entre Ríos: {exc}", file=sys.stderr)
@@ -771,7 +801,10 @@ def format_hidraulica_summary(hid: dict | None) -> str:
     """Resume las lluvias registradas hoy en la red de Hidráulica (Islas del Ibicuy)."""
     if not hid or not hid.get("available"):
         return ""
-    wet = [s for s in hid["stations"] if s["mm"] > 0]
+    valid = [s for s in hid["stations"] if s["mm"] is not None]
+    if not valid:
+        return "Sin datos cargados hoy en Islas del Ibicuy (Prefectura, Puesto Caminero, Holt Ibicuy, Brazo Largo, Mazaruca)"
+    wet = [s for s in valid if s["mm"] > 0]
     if not wet:
         return "0 mm en Islas del Ibicuy (Prefectura, Puesto Caminero, Holt Ibicuy, Brazo Largo, Mazaruca)"
     return ", ".join(f"{s['name']}: {s['mm']:.1f} mm" for s in wet)
