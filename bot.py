@@ -567,17 +567,20 @@ def get_station_summary(cfg: StationConfig, obs: list[dict]) -> dict:
 
 
 def format_station_line(cfg: StationConfig, obs: list[dict]) -> tuple[str, str]:
-    """Formatea una estación para Telegram de forma limpia y sin amontonar texto."""
+    """Formatea una estación para Telegram en renglones aireados con ↳."""
     info = get_station_summary(cfg, obs)
     if not info["available"]:
         return f"⚪ <b>{escape(cfg.name)}</b>: sin datos", "nodata"
 
     diff_paren = f" ({info['diff_str'].replace(' m', '')})"
-    head = f"{info['color']}{info['arrow']} <b>{escape(info['name'])}</b>: <code>{info['val_str']}</code>{diff_paren}"
-    if info["state"] in ("evac", "alert") or info["color_class"] == "warn":
-        detail_parts = [p for p in (info["threshold_text"], info["dt_str"]) if p]
-        return f"{head}\n   <i>↳ {escape(' • '.join(detail_parts))}</i>", info["state"]
-    return f"{head} — <i>{escape(info['dt_str'])}</i>", info["state"]
+    lines = [f"{info['color']}{info['arrow']} <b>{escape(info['name'])}</b>: <code>{info['val_str']}</code>{diff_paren}"]
+    if info["threshold_text"]:
+        lines.append(f"   <i>↳ {escape(info['threshold_text'])}</i>")
+
+    dt_parts = [p.strip() for p in info["dt_str"].split("•") if p.strip()]
+    for part in dt_parts:
+        lines.append(f"   <i>↳ {escape(part)}</i>")
+    return "\n".join(lines), info["state"]
 
 
 def estimate_surge_risk(
@@ -915,7 +918,10 @@ def build_message(
             "🌬️ <b>Clima y Sudestada (Villa Paranacito)</b>",
             f"  • Ahora: <b>{wx['temp']:.0f}°C</b> | Viento <b>{wx['wind_dir']} {wx['wind_speed']:.0f} km/h</b> (ráfagas {wx['wind_gusts']:.0f} km/h)",
             f"  • {se_note}",
-            f"  • 🌧️ Pronóstico lluvia 24 hs: {rain_24} | Próximos 3 días: {rain_72}",
+            "  • 🌧️ <b>Pronóstico lluvia 24 hs:</b>",
+            f"    ↳ {rain_24}",
+            "    ↳ <b>Próximos 3 días:</b>",
+            f"    ↳ {rain_72}",
         ]
     else:
         weather_block = ["🌬️ <b>Clima:</b> sin datos meteorológicos disponibles en este momento."]
@@ -923,12 +929,22 @@ def build_message(
     if siga and siga.get("available"):
         t_txt = f"{siga['temp']:.1f}°C" if siga["temp"] is not None else "—"
         h_txt = f"{siga['humidity']:.0f}%" if siga["humidity"] is not None else "—"
-        weather_block.append(
-            f"  • 📡 Estación INTA (Cerro): <b>{t_txt}</b> | Humedad <b>{h_txt}</b> | Lluvia hoy: <b>{siga['rain_today']:.1f} mm</b> <i>({escape(siga['time_label'])})</i>"
-        )
-    hid_txt = format_hidraulica_summary(hid)
-    if hid_txt:
-        weather_block.append(f"  • 💧 Hidráulica Entre Ríos (hoy): {escape(hid_txt)}")
+        weather_block.extend([
+            "  • 📡 <b>Estación INTA (Cerro):</b>",
+            f"    ↳ <b>{t_txt}</b>",
+            f"    ↳ Humedad <b>{h_txt}</b>",
+            f"    ↳ Lluvia hoy: <b>{siga['rain_today']:.1f} mm</b>",
+            f"    ↳ <i>({escape(siga['time_label'])})</i>",
+        ])
+    if hid and hid.get("available"):
+        cleaned_hid = clean_hidraulica_names(hid["stations"])
+        valid_hid = [(name, mm) for name, mm in cleaned_hid if mm is not None]
+        if valid_hid:
+            weather_block.append("  • 💧 <b>Hidráulica Entre Ríos (hoy):</b>")
+            for name, mm in valid_hid:
+                weather_block.append(f"    ↳ {escape(name)}: <b>{mm:.1f} mm</b>")
+        else:
+            weather_block.append("  • 💧 <b>Hidráulica Entre Ríos (hoy):</b> sin datos cargados")
 
     now_arg = datetime.now(ARG_TZ).strftime("%d/%m/%Y %H:%M")
     header_extra = f"\n⚡ <i>Aviso anticipado ({escape(reason)})</i>" if "urgente" in reason else ""
@@ -949,19 +965,19 @@ def build_message(
         *weather_block,
         "",
         "🌲 <b>Río Iguazú (cuenca alta):</b>",
-        *grouped_lines["iguazu"],
+        "\n\n".join(grouped_lines["iguazu"]),
         "",
         "🛰️ <b>Río Paraná (bajada desde el norte):</b>",
-        *grouped_lines["parana"],
+        "\n\n".join(grouped_lines["parana"]),
         "",
         "🏞️ <b>Río Uruguay y Represa Salto Grande:</b>",
-        *grouped_lines["uruguay"],
+        "\n\n".join(grouped_lines["uruguay"]),
         "",
         "🌿 <b>Afluente cercano (Río Gualeguay):</b>",
-        *grouped_lines["tributary"],
+        "\n\n".join(grouped_lines["tributary"]),
         "",
         "🌊 <b>Desembocadura / Río de la Plata (en vivo):</b>",
-        *grouped_lines["plata"],
+        "\n\n".join(grouped_lines["plata"]),
         "",
         "<i>Colores: 🔴 Alerta/Evac. • 🟡 Subiendo • 🟢 Normal • ⚪ Sin datos</i>",
         f"<i>Reporte automático: {now_arg} hs (ARG) • Fuentes: Prefectura / INA / INTA SIGA / Hidráulica ER / DNOyL / Open-Meteo\n© 2026 Fabricio Agustín Sosa Leonetti — Consultas o sugerencias por privado.</i>",
@@ -1157,10 +1173,13 @@ def build_html_page(
             rain_cls = "good"
             max_badge = f"Máx. {max_mm:.1f} mm" if max_mm > 0 else "0.0 mm"
 
+        cleaned_hid = clean_hidraulica_names(hid["stations"])
+        valid_hid = [(name, mm) for name, mm in cleaned_hid if mm is not None]
+        display_hid = valid_hid if valid_hid else cleaned_hid
         rain_items = "".join(
             f'<div class="rain-item"><span>{escape(name)}</span>'
             f'<strong>{f"{mm:.1f} mm" if mm is not None else "s/d"}</strong></div>'
-            for name, mm in clean_hidraulica_names(hid["stations"])
+            for name, mm in display_hid
         )
         local_sensors.append(
             f'<div class="station {rain_cls}">'
@@ -1243,7 +1262,12 @@ def build_html_page(
     .pill.info {{ background: var(--info-bg); color: var(--info-fg); }}
     .bar {{ height: 10px; background: var(--surface); border: 1px solid var(--border); border-radius: 999px; overflow: hidden; margin: 12px 0 6px; }}
     .bar-fill {{ width: 100%; height: 100%; background: linear-gradient(90deg, var(--good) 0%, var(--good) 76.67%, var(--warn) 76.67%, var(--warn) 86.67%, var(--bad) 86.67%, var(--bad) 100%); transition: clip-path .3s; }}
-    .bar-labels {{ display: flex; justify-content: space-between; font-size: 0.78rem; color: var(--muted); }}
+    .bar-labels {{ position: relative; height: 18px; font-size: 0.76rem; color: var(--muted); }}
+    .bar-labels span {{ position: absolute; top: 0; white-space: nowrap; }}
+    .bar-labels .lbl-0 {{ left: 0; }}
+    .bar-labels .lbl-alert {{ left: 76.67%; transform: translateX(-50%); }}
+    .bar-labels .lbl-evac {{ left: 86.67%; transform: translateX(-50%); }}
+    .bar-labels .lbl-max {{ right: 0; }}
     .summary {{ margin: 12px 0 0; font-size: 0.96rem; }}
     .chips {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 10px; }}
     .chip {{ background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 8px; text-align: center; }}
@@ -1265,8 +1289,9 @@ def build_html_page(
     .muted {{ color: var(--muted); }}
     .wx-grid {{ display: grid; gap: 6px; font-size: 0.93rem; }}
     .rain-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 6px 10px; margin-top: 8px; font-size: 0.85rem; }}
-    .rain-item {{ display: flex; justify-content: space-between; gap: 8px; padding: 4px 8px; border-radius: 6px; background: var(--card); }}
+    .rain-item {{ display: flex; justify-content: space-between; align-items: baseline; gap: 8px; padding: 4px 8px; border-radius: 6px; background: var(--card); }}
     .rain-item span {{ color: var(--muted); }}
+    .rain-item strong {{ white-space: nowrap; }}
     .label {{ color: var(--muted); margin-right: 6px; }}
     .cta {{
       display: block; text-align: center; text-decoration: none; font-weight: 700;
@@ -1309,7 +1334,7 @@ def build_html_page(
       <div class="hero-val">{current_val:.2f} m</div>
       <div><strong>{escape(trend_text)}</strong> • <span class="muted">Dato oficial: {escape(latest_dt_str)}</span></div>
       <div class="bar"><div class="bar-fill" style="clip-path:inset(0 {100 - pct}% 0 0 round 999px)"></div></div>
-      <div class="bar-labels"><span>0 m</span><span>Alerta 2,30 m</span><span>Evac. 2,60 m</span><span>3,00 m</span></div>
+      <div class="bar-labels"><span class="lbl-0">0 m</span><span class="lbl-alert">2,30</span><span class="lbl-evac">2,60</span><span class="lbl-max">3 m</span></div>
       <div style="margin-top:12px">
         <strong>🧭 Riesgo de repunte (24–72 hs):</strong> {risk_badge}
         <div class="sub muted">{escape(risk_detail)}</div>
