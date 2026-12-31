@@ -980,7 +980,7 @@ def build_message(
         "\n\n".join(grouped_lines["plata"]),
         "",
         "<i>Colores: 🔴 Alerta/Evac. • 🟡 Subiendo • 🟢 Normal • ⚪ Sin datos</i>",
-        f"<i>Reporte automático: {now_arg} hs (ARG) • Fuentes: Prefectura / INA / INTA SIGA / Hidráulica ER / DNOyL / Open-Meteo\n© 2026 Fabricio Agustín Sosa Leonetti — Consultas o sugerencias por privado.</i>",
+        f"<i>Reporte automático: {now_arg} hs (ARG) • Fuentes: Prefectura / INA / INTA SIGA / Hidráulica ER / AFE / DNOyL / Open-Meteo\n© 2026 Fabricio Agustín Sosa Leonetti — Consultas o sugerencias por privado.</i>",
     ]
     return "\n".join(lines)
 
@@ -1380,7 +1380,7 @@ def build_html_page(
     </section>
 
     <footer>
-      Fuentes oficiales: Prefectura Naval Argentina (en vivo) • Instituto Nacional del Agua (INA) • INTA SIGA (Estación Cerro) • Hidráulica de Entre Ríos • DNOyL (tiempos de onda) • Open-Meteo.<br>
+      Fuentes oficiales: Prefectura Naval Argentina (en vivo) • Instituto Nacional del Agua (INA) • INTA SIGA (Estación Cerro) • Hidráulica de Entre Ríos • AFE / DNOyL (tiempos de onda) • Open-Meteo.<br>
       Colores: 🔴 Alerta o Evacuación • 🟡 Precaución (subiendo) • 🟢 Normal.<br><br>
       <strong>© 2026 Fabricio Agustín Sosa Leonetti. Todos los derechos reservados.</strong><br>
       <span>Uso exclusivamente informativo. Ante emergencias hídricas, seguir siempre las indicaciones oficiales de Prefectura Naval Argentina y Defensa Civil. Prohibida la copia, reproducción o redistribución no autorizada de este sitio o su diseño. Consultas o sugerencias: escribir por privado.</span>
