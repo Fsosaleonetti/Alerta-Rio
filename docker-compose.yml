@@ -1,0 +1,11 @@
+services:
+  alerta-rio:
+    build: .
+    container_name: alerta-rio-paranacito
+    ports:
+      - "8080:8080"
+    environment:
+      - OUTPUT_HTML_PATH=/app/dist/index.html
+      - TZ=America/Argentina/Buenos_Aires
+      - CARTO_API_KEY=${CARTO_API_KEY:-}
+    restart: unless-stopped

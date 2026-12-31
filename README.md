@@ -30,3 +30,14 @@ Bot automático en Python (sin dependencias externas, solo librería estándar) 
 ## Prueba local (Sin enviar a Telegram)
 ```bash
 python bot.py --dry-run
+```
+
+## Prueba local con Docker (Web)
+Para levantar la página web con datos reales en `http://localhost:8080` sin enviar mensajes a Telegram:
+```bash
+docker compose up --build
+```
+Para refrescar los datos con el contenedor corriendo:
+```bash
+docker compose exec alerta-rio python bot.py --dry-run
+```
