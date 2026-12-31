@@ -30,6 +30,20 @@ CARTO_API_KEY = os.environ.get("CARTO_API_KEY", "").strip()
 TELEGRAM_CHANNEL_URL = "https://t.me/Alertas_Villa_Paranacito"
 WEB_APP_URL = os.environ.get("WEB_APP_URL", "https://fsosaleonetti.github.io/Alerta-Rio/").strip()
 URGENT_COOLDOWN_HOURS = 6
+NEW_YEAR_2027_STATE_KEY = "new_year_2027_sent"
+NEW_YEAR_2027_START = datetime(2026, 12, 31, 23, 45, 0, tzinfo=ARG_TZ)
+NEW_YEAR_2027_END = datetime(2027, 1, 2, 0, 0, 0, tzinfo=ARG_TZ)
+NEW_YEAR_2027_TELEGRAM_MSG = (
+    "🥂 ¡Feliz 2027, isleños, vecinos y amigos!\n\n"
+    "Espero que cierren este año lo mejor posible y que el 2027 nos traiga mucha salud, trabajo y tranquilidad a todos.\n\n"
+    "Sé que no es el fin de año que nadie esperaba con el agua así, pero acompañémonos en estos momentos complicados: entre todos, ayudándonos y estando informados, vamos a pasar esta situación mucho más tranquilos.\n\n"
+    "De mi lado, voy a seguir actualizando y mejorando el monitor para que no les falte información clara en ningún momento.\n\n"
+    "¡Un abrazo grande a cada familia y muy feliz año nuevo! 🌊✨"
+)
+NEW_YEAR_2027_WEB_MSG = (
+    "🥂 ¡Feliz 2027, isleños, vecinos y amigos! Que el año que empieza sea mucho mejor para todos. "
+    "Acompañémonos en estos momentos complicados: entre todos podemos pasar esta situación más tranquilos. ¡Un abrazo grande!"
+)
 
 # Mapeo de puertos en la tabla en vivo de Prefectura Naval Argentina -> series_id del INA
 PNA_PORT_TO_SERIES_ID: dict[str, int] = {
@@ -754,7 +768,8 @@ def save_alert_state(
     urgent_reason: str | None = None,
     main_val: float | None = None,
     slot: str | None = None,
-) -> None:
+    new_year_sent: bool = False,
+) -> dict:
     """Actualiza el archivo de estado con el último envío programado y/o urgente."""
     updated = dict(state)
     if urgent_reason is not None and main_val is not None:
@@ -763,10 +778,21 @@ def save_alert_state(
         updated["last_level"] = main_val
     if slot is not None:
         updated["last_sent_slot"] = slot
+    if new_year_sent:
+        updated[NEW_YEAR_2027_STATE_KEY] = True
     try:
         STATE_FILE.write_text(json.dumps(updated, indent=2), encoding="utf-8")
     except OSError as exc:
         print(f"Aviso: no se pudo guardar {STATE_FILE}: {exc}", file=sys.stderr)
+    return updated
+
+
+def should_send_new_year_greeting(state: dict, now_arg: datetime | None = None) -> bool:
+    """Devuelve True si corresponde enviar el saludo único de Año Nuevo 2027."""
+    if state.get(NEW_YEAR_2027_STATE_KEY):
+        return False
+    current = now_arg or datetime.now(ARG_TZ)
+    return NEW_YEAR_2027_START <= current < NEW_YEAR_2027_END
 
 
 def is_in_urgent_cooldown(reason: str, main_val: float, state: dict) -> bool:
@@ -1608,6 +1634,15 @@ def build_html_page(
         else ""
     )
 
+    new_year_banner_html = (
+        '<div id="newYearBanner" role="status" class="hidden bg-light-secondary-container dark:bg-dark-secondary-container text-light-on-secondary-container dark:text-dark-on-secondary-container border border-light-primary/30 dark:border-dark-primary/30 rounded-lg px-gutter-md py-gutter-md flex items-start justify-between gap-gutter-sm mb-gutter-sm">'
+        f'  <span class="font-body text-body-sm sm:text-body-md leading-relaxed">{escape(NEW_YEAR_2027_WEB_MSG)}</span>'
+        '  <button id="newYearBannerClose" type="button" aria-label="Cerrar mensaje de Año Nuevo" class="shrink-0 p-1 rounded-sm hover:bg-black/10 dark:hover:bg-white/10 transition-colors">'
+        '    <span class="material-symbols-outlined text-title-md" aria-hidden="true">close</span>'
+        '  </button>'
+        '</div>'
+    )
+
     return f"""<!DOCTYPE html>
 <html lang="es">
 <head>
@@ -1772,7 +1807,7 @@ def build_html_page(
       </div>
     </header>
 
-    <div class="max-w-[1200px] w-full mx-auto px-gutter-md lg:px-gutter-lg pt-gutter-md empty:hidden">{emergency_banner_html}</div>
+    <div class="max-w-[1200px] w-full mx-auto px-gutter-md lg:px-gutter-lg pt-gutter-md empty:hidden">{new_year_banner_html}{emergency_banner_html}</div>
 
     <!-- Main Two-Column Command Bento -->
     <main class="flex-1 w-full max-w-[1200px] mx-auto px-gutter-md lg:px-gutter-lg py-gutter-md sm:py-gutter-lg grid grid-cols-1 lg:grid-cols-12 gap-gutter-lg sm:gap-gutter-xl items-start">
@@ -2135,6 +2170,38 @@ def build_html_page(
           }});
         }}
       }}
+
+      var nyBanner = document.getElementById("newYearBanner");
+      var nyClose = document.getElementById("newYearBannerClose");
+      if (nyBanner) {{
+        var nyDismissed = false;
+        try {{
+          nyDismissed = localStorage.getItem("paranacito_ny2027_dismissed") === "1";
+        }} catch (e) {{}}
+        var nyStart = Date.parse("2026-12-31T23:50:00-03:00");
+        var nyEnd = Date.parse("2027-01-03T00:00:00-03:00");
+        var showNyBanner = function() {{
+          var nowMs = Date.now();
+          if (!nyDismissed && nowMs >= nyStart && nowMs < nyEnd) {{
+            nyBanner.classList.remove("hidden");
+          }} else {{
+            nyBanner.classList.add("hidden");
+          }}
+        }};
+        showNyBanner();
+        var msUntilStart = nyStart - Date.now();
+        if (!nyDismissed && msUntilStart > 0 && msUntilStart < 86400000) {{
+          setTimeout(showNyBanner, msUntilStart + 500);
+        }}
+        if (nyClose) {{
+          nyClose.addEventListener("click", function() {{
+            nyBanner.classList.add("hidden");
+            try {{
+              localStorage.setItem("paranacito_ny2027_dismissed", "1");
+            }} catch (e) {{}}
+          }});
+        }}
+      }}
     }})();
   </script>
 </body>
@@ -2173,6 +2240,7 @@ def main() -> int:
         or "--dry-run" in sys.argv
         or os.environ.get("FORCE_SEND", "").lower() == "true"
     )
+    send_new_year = should_send_new_year_greeting(state)
     send_now, reason, is_urgent, sent_slot = should_send_now(main_obs, all_obs, wx, force=force, state=state)
     message = build_message(main_obs, all_obs, wx, siga=siga, hid=hid, reason=reason)
 
@@ -2180,14 +2248,30 @@ def main() -> int:
     chat_ids = parse_chat_ids(os.environ.get("TELEGRAM_CHAT_ID", ""))
 
     if "--dry-run" in sys.argv or not token or not chat_ids:
+        if send_new_year:
+            print("--- MODO PRUEBA (Saludo Año Nuevo 2027) ---")
+            print(NEW_YEAR_2027_TELEGRAM_MSG)
         print(f"--- MODO PRUEBA ({reason}) ---")
         print(message)
         if not token or not chat_ids:
             print("\nFaltan TELEGRAM_BOT_TOKEN o TELEGRAM_CHAT_ID para enviar.", file=sys.stderr)
         return 0
 
+    if send_new_year:
+        ny_errors = []
+        for cid in chat_ids:
+            try:
+                send_telegram_message(token, cid, NEW_YEAR_2027_TELEGRAM_MSG, silent=False)
+                print(f"Saludo de Año Nuevo 2027 enviado a Telegram (chat {cid}).")
+            except (urllib.error.URLError, TimeoutError, http.client.HTTPException, json.JSONDecodeError, RuntimeError) as exc:
+                ny_errors.append(f"chat {cid}: {exc}")
+        if ny_errors:
+            print("Errores al enviar saludo de Año Nuevo: " + "; ".join(ny_errors), file=sys.stderr)
+        else:
+            state = save_alert_state(state, new_year_sent=True)
+
     if not send_now:
-        print(f"Sin envío en este horario ({reason}).")
+        print(f"Sin envío de reporte en este horario ({reason}).")
         return 0
 
     silent = not is_urgent

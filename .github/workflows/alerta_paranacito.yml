@@ -5,6 +5,8 @@ on:
     # Cada 30 minutos: actualiza la web en GitHub Pages siempre con Prefectura en vivo + INA + clima.
     # En Telegram envía reportes cada 30 min (08:00 a 00:00 ARG) en silencio, más avisos urgentes con cooldown de 6 hs.
     - cron: "*/30 * * * *"
+    # Saludo único de Año Nuevo 2027 a las 23:50 ARG (02:50 UTC del 01/01)
+    - cron: "50 2 1 1 *"
   workflow_dispatch: # Permite ejecutarlo desde cron-job.org o manualmente desde GitHub
     inputs:
       force_send:
