@@ -591,48 +591,33 @@ def get_station_summary(cfg: StationConfig, obs: list[dict]) -> dict:
     }
 
 
-def _compact_travel_label(raw: str) -> str:
-    """Compacta la etiqueta de tiempo de onda para mantener cada estación en 1 sola línea."""
-    txt = raw.strip()
-    if not txt:
-        return ""
-    txt = txt.replace(" días al Delta", " d").replace(" día al Delta", " d").replace(" hs al Delta", "h")
-    txt = txt.replace("en el día (en el Delta)", "en el día").replace("en el día (frente al Delta)", "en el día")
-    txt = txt.replace("en el día (afluente cercano)", "en el día").replace("impacta en el Delta en horas", "horas")
-    return txt
+_TELEGRAM_SHORT_NAMES: dict[str, str] = {
+    "Puerto Iguazú": "Pto. Iguazú",
+    "Paso de los Libres": "P. de los Libres",
+    "Monte Caseros": "M. Caseros",
+    "Salto Grande (Embalse)": "S. Grande (Emb.)",
+    "Salto Grande (Abajo)": "S. Grande (Abajo)",
+    "Concepción del Uruguay": "C. del Uruguay",
+    "Boca Gualeguaychú": "Boca Gchu.",
+    "Nueva Palmira": "N. Palmira",
+    "Puerto Ruiz (Río Gualeguay)": "Pto. Ruiz",
+    "Buenos Aires (Río de la Plata)": "Bs. As.",
+}
 
 
 def format_station_line(cfg: StationConfig, obs: list[dict]) -> tuple[str, str]:
-    """Formatea una estación para Telegram en 1 sola línea compacta."""
+    """Formatea una estación para Telegram en 1 línea ultra compacta: color+flecha, nombre corto, altura y variación."""
     info = get_station_summary(cfg, obs)
+    short_name = _TELEGRAM_SHORT_NAMES.get(cfg.name, cfg.name)
     if not info["available"]:
-        return f"⚪ <b>{escape(cfg.name)}</b>: sin datos", "nodata"
+        return f"⚪ <b>{escape(short_name)}</b>: s/d", "nodata"
 
     latest = obs[-1]
     val = float(latest["valor"])
     diff = get_station_diff(obs)
     diff_txt = f"{diff:+.2f}" if (diff is not None and abs(diff) > 0.02) else "="
 
-    if cfg.evacuation is not None and val >= cfg.evacuation:
-        thresh_txt = f" [EVAC ≥{cfg.evacuation:.2f}]"
-    elif cfg.alert is not None and val >= cfg.alert:
-        thresh_txt = f" [ALERTA ≥{cfg.alert:.2f}]"
-    elif cfg.alert is not None:
-        thresh_txt = f" [A: {cfg.alert:.2f}]"
-    else:
-        thresh_txt = ""
-
-    latest_dt = parse_iso_to_arg(latest["timestart"])
-    now_arg_date = datetime.now(ARG_TZ).date()
-    hora_txt = f"{latest_dt.strftime('%H')}h" if latest_dt.date() == now_arg_date else f"{latest_dt.strftime('%d/%m %H')}h"
-
-    extra_raw = _compact_travel_label(cfg.travel_days) or cfg.note
-    extra_txt = f" · {escape(extra_raw)}" if extra_raw else ""
-
-    line = (
-        f"{info['color']}{info['arrow']} <b>{escape(cfg.name)}</b>: "
-        f"{val:.2f} m ({diff_txt}){thresh_txt} {hora_txt}{extra_txt}"
-    )
+    line = f"{info['color']}{info['arrow']} <b>{escape(short_name)}</b>: {val:.2f} m ({diff_txt})"
     return line, info["state"]
 
 
@@ -1003,18 +988,17 @@ def build_message(
         "",
         *weather_block,
         "",
-        "🌲 <b>Río Iguazú:</b>",
+        "🌲 <b>Iguazú:</b>",
         *grouped_lines["iguazu"],
-        "🛰️ <b>Río Paraná:</b>",
+        "🛰️ <b>Paraná:</b>",
         *grouped_lines["parana"],
-        "🏞️ <b>Río Uruguay y Salto Grande:</b>",
+        "🏞️ <b>Uruguay / S. Grande:</b>",
         *grouped_lines["uruguay"],
-        "🌿 <b>Afluente (Gualeguay):</b>",
+        "🌿 <b>Gualeguay:</b>",
         *grouped_lines["tributary"],
-        "🌊 <b>Desembocadura / Río de la Plata:</b>",
+        "🌊 <b>Río de la Plata:</b>",
         *grouped_lines["plata"],
         "",
-        "<i>Colores: 🔴 Alerta/Evac. • 🟡 Subiendo • 🟢 Normal • ⚪ S/D</i>",
         f"<i>Auto: {now_arg}h (ARG) • Fuentes: PNA / INA / INTA SIGA / Hidráulica ER / AFE / DNOyL / Open-Meteo\n© 2026 Fabricio Agustín Sosa Leonetti</i>",
     ]
     text = "\n".join(lines)
