@@ -50,6 +50,7 @@ jobs:
           ALERT_STATE_FILE: .alert_state.json
           OUTPUT_HTML_PATH: _site/index.html
           PNA_ALTURAS_URL: https://alerta-rio-sooty.vercel.app/api/prefectura
+          CARTO_API_KEY: ${{ secrets.CARTO_API_KEY }}
         run: python bot.py
 
       - name: Configurar GitHub Pages
