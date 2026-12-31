@@ -1077,18 +1077,19 @@ def _status_dot_class(color_class: str) -> str:
 
 
 def _render_station_card(info: dict) -> str:
-    """Renderiza una tarjeta de estación centrada: verde=normal, amarillo=alerta, rojo=evacuación."""
+    """Renderiza una tarjeta de estación centrada, fondo neutro (claro/oscuro) y pestaña izquierda por estado."""
     state = info.get("state", "nodata")
     dot_cls = {
         "evac": "bg-red-600 dark:bg-red-500",
         "alert": "bg-yellow-500 dark:bg-yellow-400",
         "normal": "bg-emerald-600 dark:bg-emerald-500",
     }.get(state, "bg-light-outline dark:bg-dark-outline")
-    card_state_cls = {
-        "evac": "bg-red-500/15 dark:bg-red-500/20 border-red-500/50",
-        "alert": "bg-yellow-300/40 dark:bg-yellow-400/20 border-yellow-500/60",
-        "normal": "bg-emerald-500/10 dark:bg-emerald-500/15 border-emerald-500/35",
-    }.get(state, "bg-light-surface-container-low dark:bg-dark-surface-container border-light-outline-variant dark:border-dark-outline-variant")
+    border_left_cls = {
+        "evac": "border-l-4 border-l-red-600 dark:border-l-red-500",
+        "alert": "border-l-4 border-l-yellow-500 dark:border-l-yellow-400",
+        "normal": "border-l-4 border-l-emerald-600 dark:border-l-emerald-500",
+    }.get(state, "border-l-4 border-l-light-outline dark:border-l-dark-outline")
+    card_state_cls = "bg-light-surface-container-low dark:bg-dark-surface-container border-light-outline-variant dark:border-dark-outline-variant"
 
     if info["arrow"] == "⬆️":
         trend_icon = "trending_up"
@@ -1142,7 +1143,7 @@ def _render_station_card(info: dict) -> str:
         sub_dt = ""
 
     return (
-        f'<div class="{card_state_cls} border rounded-md p-gutter-md flex flex-col items-center text-center gap-gutter-xs">'
+        f'<div class="{card_state_cls} {border_left_cls} border rounded-md p-gutter-md flex flex-col items-center text-center gap-gutter-xs">'
         f'  <div class="flex items-center justify-center gap-gutter-xs font-title text-title-md text-light-on-surface dark:text-dark-on-surface">'
         f'    <span class="inline-block w-2.5 h-2.5 rounded-full {dot_cls} shrink-0" aria-hidden="true"></span>'
         f'    <span>{escape(info["name"])}</span>'
