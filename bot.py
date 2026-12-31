@@ -28,6 +28,7 @@ STATE_FILE = Path(os.environ.get("ALERT_STATE_FILE", ".alert_state.json"))
 OUTPUT_HTML_PATH = os.environ.get("OUTPUT_HTML_PATH", "").strip()
 CARTO_API_KEY = os.environ.get("CARTO_API_KEY", "").strip()
 TELEGRAM_CHANNEL_URL = "https://t.me/Alertas_Villa_Paranacito"
+WEB_APP_URL = os.environ.get("WEB_APP_URL", "https://fsosaleonetti.github.io/Alerta-Rio/").strip()
 URGENT_COOLDOWN_HOURS = 6
 
 # Mapeo de puertos en la tabla en vivo de Prefectura Naval Argentina -> series_id del INA
@@ -590,21 +591,49 @@ def get_station_summary(cfg: StationConfig, obs: list[dict]) -> dict:
     }
 
 
+def _compact_travel_label(raw: str) -> str:
+    """Compacta la etiqueta de tiempo de onda para mantener cada estación en 1 sola línea."""
+    txt = raw.strip()
+    if not txt:
+        return ""
+    txt = txt.replace(" días al Delta", " d").replace(" día al Delta", " d").replace(" hs al Delta", "h")
+    txt = txt.replace("en el día (en el Delta)", "en el día").replace("en el día (frente al Delta)", "en el día")
+    txt = txt.replace("en el día (afluente cercano)", "en el día").replace("impacta en el Delta en horas", "horas")
+    return txt
+
+
 def format_station_line(cfg: StationConfig, obs: list[dict]) -> tuple[str, str]:
-    """Formatea una estación para Telegram en renglones aireados con ↳."""
+    """Formatea una estación para Telegram en 1 sola línea compacta."""
     info = get_station_summary(cfg, obs)
     if not info["available"]:
         return f"⚪ <b>{escape(cfg.name)}</b>: sin datos", "nodata"
 
-    diff_paren = f" ({info['diff_str'].replace(' m', '')})"
-    lines = [f"{info['color']}{info['arrow']} <b>{escape(info['name'])}</b>: <code>{info['val_str']}</code>{diff_paren}"]
-    if info["threshold_text"]:
-        lines.append(f"   <i>↳ {escape(info['threshold_text'])}</i>")
+    latest = obs[-1]
+    val = float(latest["valor"])
+    diff = get_station_diff(obs)
+    diff_txt = f"{diff:+.2f}" if (diff is not None and abs(diff) > 0.02) else "="
 
-    dt_parts = [p.strip() for p in info["dt_str"].split("•") if p.strip()]
-    for part in dt_parts:
-        lines.append(f"   <i>↳ {escape(part)}</i>")
-    return "\n".join(lines), info["state"]
+    if cfg.evacuation is not None and val >= cfg.evacuation:
+        thresh_txt = f" [EVAC ≥{cfg.evacuation:.2f}]"
+    elif cfg.alert is not None and val >= cfg.alert:
+        thresh_txt = f" [ALERTA ≥{cfg.alert:.2f}]"
+    elif cfg.alert is not None:
+        thresh_txt = f" [A: {cfg.alert:.2f}]"
+    else:
+        thresh_txt = ""
+
+    latest_dt = parse_iso_to_arg(latest["timestart"])
+    now_arg_date = datetime.now(ARG_TZ).date()
+    hora_txt = f"{latest_dt.strftime('%H')}h" if latest_dt.date() == now_arg_date else f"{latest_dt.strftime('%d/%m %H')}h"
+
+    extra_raw = _compact_travel_label(cfg.travel_days) or cfg.note
+    extra_txt = f" · {escape(extra_raw)}" if extra_raw else ""
+
+    line = (
+        f"{info['color']}{info['arrow']} <b>{escape(cfg.name)}</b>: "
+        f"{val:.2f} m ({diff_txt}){thresh_txt} {hora_txt}{extra_txt}"
+    )
+    return line, info["state"]
 
 
 def estimate_surge_risk(
@@ -884,7 +913,7 @@ def build_message(
     hid: dict | None = None,
     reason: str = "",
 ) -> str:
-    """Arma el mensaje completo formateado en HTML para Telegram."""
+    """Arma el mensaje completo compacto en HTML para Telegram (<= 4096 caracteres)."""
     if not main_obs:
         return (
             "🌊 <b>Reporte Villa Paranacito</b>\n\n"
@@ -902,11 +931,13 @@ def build_message(
     status = get_status_label(current_val)
     trend = get_trend_label(current_val, prev_val)
 
-    history_lines = []
-    for obs in main_obs[-4:]:
-        dt = parse_iso_to_arg(obs["timestart"]).strftime("%d/%m (%H hs)")
-        val = float(obs["valor"])
-        history_lines.append(f"  • {dt}: <b>{val:.2f} m</b>")
+    recent_pairs = []
+    recent_items = [
+        f"{parse_iso_to_arg(o['timestart']).strftime('%d/%m %H')}h: <b>{float(o['valor']):.2f} m</b>"
+        for o in main_obs[-4:]
+    ]
+    for i in range(0, len(recent_items), 2):
+        recent_pairs.append("• " + " | ".join(recent_items[i : i + 2]))
 
     grouped_lines: dict[str, list[str]] = {"iguazu": [], "parana": [], "uruguay": [], "tributary": [], "plata": []}
     upstream_states: dict[str, list[str]] = {"evac": [], "alert": [], "normal": [], "nodata": []}
@@ -927,86 +958,71 @@ def build_message(
         if wx["sudestada_risk"]:
             peak_spd = max(wx["wind_speed"], wx["max_se_speed"])
             peak_gst = max(wx["wind_gusts"], wx["max_se_gusts"])
-            motivo = f"viento {wx['wind_dir']} hasta {peak_spd:.0f} km/h, ráf. {peak_gst:.0f} km/h"
+            motivo = f"viento {wx['wind_dir']} hasta {peak_spd:.0f} km/h, ráf. {peak_gst:.0f}"
             if plata_rising:
-                motivo += " + Río de la Plata en alza"
-            se_note = f"⚠️ <b>Con riesgo de sudestada</b> ({escape(motivo)})"
+                motivo += " + Plata en alza"
+            se_note = f"⚠️ <b>Sudestada</b> ({escape(motivo)})"
         elif wx["sudestada_72h"]:
-            se_note = f"🟡 <b>Posible viento SE/S en 48–72 hs</b> (ráf. hasta {wx['max_se_gusts']:.0f} km/h)"
+            se_note = f"🟡 <b>Posible SE/S 48–72h</b> (ráf. {wx['max_se_gusts']:.0f} km/h)"
         else:
-            se_note = "🟢 Sin sudestada prevista en los próximos 3 días"
+            se_note = "🟢 Sin sudestada (3 d)"
 
-        rain_24 = f"<b>{wx['rain_24h']:.1f} mm</b> (prob. {wx['prob_24h']}%)"
-        rain_72 = f"<b>{wx['rain_72h']:.1f} mm</b> (prob. {wx['prob_72h']}%)"
         weather_block = [
-            "🌬️ <b>Clima y Sudestada (Villa Paranacito)</b>",
-            f"  • Ahora: <b>{wx['temp']:.0f}°C</b> | Viento <b>{wx['wind_dir']} {wx['wind_speed']:.0f} km/h</b> (ráfagas {wx['wind_gusts']:.0f} km/h)",
-            f"  • {se_note}",
-            "  • 🌧️ <b>Pronóstico lluvia 24 hs:</b>",
-            f"    ↳ {rain_24}",
-            "    ↳ <b>Próximos 3 días:</b>",
-            f"    ↳ {rain_72}",
+            f"🌬️ <b>Clima:</b> <b>{wx['temp']:.0f}°C</b> | Viento <b>{escape(wx['wind_dir'])} {wx['wind_speed']:.0f} km/h</b> (ráf. {wx['wind_gusts']:.0f}) | {se_note}",
+            f"🌧️ <b>Lluvia:</b> 24h <b>{wx['rain_24h']:.1f} mm</b> ({wx['prob_24h']}%) | 72h <b>{wx['rain_72h']:.1f} mm</b> ({wx['prob_72h']}%)",
         ]
     else:
-        weather_block = ["🌬️ <b>Clima:</b> sin datos meteorológicos disponibles en este momento."]
+        weather_block = ["🌬️ <b>Clima:</b> sin datos meteorológicos disponibles."]
 
     if siga and siga.get("available"):
         t_txt = f"{siga['temp']:.1f}°C" if siga["temp"] is not None else "—"
         h_txt = f"{siga['humidity']:.0f}%" if siga["humidity"] is not None else "—"
-        weather_block.extend([
-            "  • 📡 <b>Estación INTA (Cerro):</b>",
-            f"    ↳ <b>{t_txt}</b>",
-            f"    ↳ Humedad <b>{h_txt}</b>",
-            f"    ↳ Lluvia hoy: <b>{siga['rain_today']:.1f} mm</b>",
-            f"    ↳ <i>({escape(siga['time_label'])})</i>",
-        ])
+        weather_block.append(
+            f"📡 <b>INTA Cerro:</b> <b>{t_txt}</b> | HR <b>{h_txt}</b> | Lluvia hoy <b>{siga['rain_today']:.1f} mm</b> ({escape(siga['time_label'])})"
+        )
     if hid and hid.get("available"):
         cleaned_hid = clean_hidraulica_names(hid["stations"])
-        valid_hid = [(name, mm) for name, mm in cleaned_hid if mm is not None]
+        valid_hid = [(name.replace("Villa Paranacito", "VP"), mm) for name, mm in cleaned_hid if mm is not None]
         if valid_hid:
-            weather_block.append("  • 💧 <b>Hidráulica Entre Ríos (hoy):</b>")
-            for name, mm in valid_hid:
-                weather_block.append(f"    ↳ {escape(name)}: <b>{mm:.1f} mm</b>")
+            hid_items = " | ".join(f"{escape(name)} {mm:.1f}" for name, mm in valid_hid)
+            weather_block.append(f"💧 <b>Hidráulica ER (hoy):</b> {hid_items} mm")
         else:
-            weather_block.append("  • 💧 <b>Hidráulica Entre Ríos (hoy):</b> sin datos cargados")
+            weather_block.append("💧 <b>Hidráulica ER (hoy):</b> sin datos cargados")
 
     now_arg = datetime.now(ARG_TZ).strftime("%d/%m/%Y %H:%M")
-    header_extra = f"\n⚡ <i>Aviso anticipado ({escape(reason)})</i>" if "urgente" in reason else ""
+    header_extra = f" | ⚡ <i>{escape(reason)}</i>" if "urgente" in reason else ""
 
     lines = [
         f"🌊 <b>Villa Paranacito</b> — <code>{current_val:.2f} m</code>{header_extra}",
-        f"🚦 {status}",
-        f"📊 {trend}",
-        f"🧭 <b>Riesgo de repunte (24–72 hs):</b> {risk_badge}",
-        f"   <i>↳ {escape(risk_detail)}</i>",
-        f"   <i>↳ Dato oficial: {latest_dt.strftime('%d/%m/%Y %H:%M')} hs</i>",
+        f"🚦 {status} | 📊 {trend}",
+        f"🧭 <b>Repunte 24–72h:</b> {risk_badge} ({escape(risk_detail)}) · Oficial: {latest_dt.strftime('%d/%m %H:%M')}h",
+        f"💬 <b>Resumen:</b> {escape(summary)}",
         "",
-        f"💬 <b>En resumen:</b> {escape(summary)}",
-        "",
-        "📅 <b>Últimos registros en Villa Paranacito:</b>",
-        *history_lines,
+        "📅 <b>Últimos registros:</b>",
+        *recent_pairs,
         "",
         *weather_block,
         "",
-        "🌲 <b>Río Iguazú (cuenca alta):</b>",
-        "\n\n".join(grouped_lines["iguazu"]),
+        "🌲 <b>Río Iguazú:</b>",
+        *grouped_lines["iguazu"],
+        "🛰️ <b>Río Paraná:</b>",
+        *grouped_lines["parana"],
+        "🏞️ <b>Río Uruguay y Salto Grande:</b>",
+        *grouped_lines["uruguay"],
+        "🌿 <b>Afluente (Gualeguay):</b>",
+        *grouped_lines["tributary"],
+        "🌊 <b>Desembocadura / Río de la Plata:</b>",
+        *grouped_lines["plata"],
         "",
-        "🛰️ <b>Río Paraná (bajada desde el norte):</b>",
-        "\n\n".join(grouped_lines["parana"]),
-        "",
-        "🏞️ <b>Río Uruguay y Represa Salto Grande:</b>",
-        "\n\n".join(grouped_lines["uruguay"]),
-        "",
-        "🌿 <b>Afluente cercano (Río Gualeguay):</b>",
-        "\n\n".join(grouped_lines["tributary"]),
-        "",
-        "🌊 <b>Desembocadura / Río de la Plata (en vivo):</b>",
-        "\n\n".join(grouped_lines["plata"]),
-        "",
-        "<i>Colores: 🔴 Alerta/Evac. • 🟡 Subiendo • 🟢 Normal • ⚪ Sin datos</i>",
-        f"<i>Reporte automático: {now_arg} hs (ARG) • Fuentes: Prefectura / INA / INTA SIGA / Hidráulica ER / AFE / DNOyL / Open-Meteo\n© 2026 Fabricio Agustín Sosa Leonetti — Consultas o sugerencias por privado.</i>",
+        "<i>Colores: 🔴 Alerta/Evac. • 🟡 Subiendo • 🟢 Normal • ⚪ S/D</i>",
+        f"<i>Auto: {now_arg}h (ARG) • Fuentes: PNA / INA / INTA SIGA / Hidráulica ER / AFE / DNOyL / Open-Meteo\n© 2026 Fabricio Agustín Sosa Leonetti</i>",
     ]
-    return "\n".join(lines)
+    text = "\n".join(lines)
+    if len(text) > 4000:
+        print(f"Advertencia: mensaje Telegram supera 4000 caracteres ({len(text)}); compactando espacios.", file=sys.stderr)
+        text = re.sub(r"\n{2,}", "\n", text)
+        text = re.sub(r" {2,}", " ", text)
+    return text
 
 
 def split_telegram_message(text: str, limit: int = 4096) -> list[str]:
@@ -1034,16 +1050,20 @@ def split_telegram_message(text: str, limit: int = 4096) -> list[str]:
 def send_telegram_message(token: str, chat_id: str, text: str, silent: bool = False) -> None:
     """Envía el mensaje a un chat de Telegram usando la Bot API."""
     url = f"https://api.telegram.org/bot{token}/sendMessage"
-    for part in split_telegram_message(text):
-        payload = json.dumps(
-            {
-                "chat_id": chat_id,
-                "text": part,
-                "parse_mode": "HTML",
-                "disable_web_page_preview": True,
-                "disable_notification": silent,
+    parts = split_telegram_message(text)
+    for idx, part in enumerate(parts):
+        body: dict = {
+            "chat_id": chat_id,
+            "text": part,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+            "disable_notification": silent,
+        }
+        if idx == len(parts) - 1 and WEB_APP_URL:
+            body["reply_markup"] = {
+                "inline_keyboard": [[{"text": "🗺️ Ver mapa interactivo e histórico", "url": WEB_APP_URL}]]
             }
-        ).encode("utf-8")
+        payload = json.dumps(body).encode("utf-8")
 
         req = urllib.request.Request(
             url,
