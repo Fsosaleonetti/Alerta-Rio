@@ -26,6 +26,7 @@ HIDRAULICA_STATION_CODES = ("163", "183", "160", "161", "162")
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 STATE_FILE = Path(os.environ.get("ALERT_STATE_FILE", ".alert_state.json"))
 OUTPUT_HTML_PATH = os.environ.get("OUTPUT_HTML_PATH", "").strip()
+CARTO_API_KEY = os.environ.get("CARTO_API_KEY", "").strip()
 TELEGRAM_CHANNEL_URL = "https://t.me/Alertas_Villa_Paranacito"
 URGENT_COOLDOWN_HOURS = 6
 
@@ -47,6 +48,29 @@ PNA_PORT_TO_SERIES_ID: dict[str, int] = {
     "GUALEGUAYCHU": 99,
     "BOCA GUALEGUAYCHU": 84,
     "PUERTO RUIZ": 46,
+}
+
+# Coordenadas (lat, lon) para el mapa interactivo de la cuenca
+STATION_COORDS: dict[int, tuple[float, float]] = {
+    43: (-33.713, -58.659),     # Villa Paranacito
+    8: (-25.670, -54.041),      # Andresito
+    9: (-25.597, -54.578),      # Puerto Iguazú
+    30: (-31.648, -60.708),     # Santa Fe
+    34: (-32.944, -60.630),     # Rosario
+    38: (-33.679, -59.662),     # San Pedro
+    45: (-33.758, -59.174),     # Ibicuy
+    72: (-29.713, -57.088),     # Paso de los Libres
+    74: (-30.252, -57.636),     # Monte Caseros
+    77: (-31.266, -57.934),     # Salto Grande (Embalse)
+    78: (-31.278, -57.938),     # Salto Grande (Abajo)
+    79: (-31.393, -58.017),     # Concordia
+    81: (-32.485, -58.232),     # Concepción del Uruguay
+    99: (-33.009, -58.511),     # Gualeguaychú
+    84: (-33.076, -58.419),     # Boca Gualeguaychú
+    3280: (-33.875, -58.416),   # Nueva Palmira
+    46: (-33.226, -59.354),     # Puerto Ruiz (Río Gualeguay)
+    52: (-34.436, -58.545),     # San Fernando
+    85: (-34.578, -58.395),     # Buenos Aires (Río de la Plata)
 }
 
 PNA_MONTHS: dict[str, int] = {
@@ -94,7 +118,7 @@ UPSTREAM_STATIONS: tuple[StationConfig, ...] = (
     StationConfig(30, "Santa Fe", "parana", alert=5.30, evacuation=5.70, travel_days="~9–11 días al Delta"),
     StationConfig(34, "Rosario", "parana", alert=5.00, evacuation=5.25, travel_days="~2–4 días al Delta"),
     StationConfig(38, "San Pedro", "parana", alert=3.40, evacuation=3.60, travel_days="~1–2 días al Delta"),
-    StationConfig(45, "Ibicuy", "parana", alert=2.00, evacuation=2.30),
+    StationConfig(45, "Ibicuy", "parana", alert=2.00, evacuation=2.30, travel_days="en el día (en el Delta)"),
     # Río Uruguay y Represa Salto Grande
     StationConfig(72, "Paso de los Libres", "uruguay", alert=7.50, evacuation=8.50, travel_days="~7–8 días al Delta"),
     StationConfig(74, "Monte Caseros", "uruguay", alert=7.50, evacuation=8.50, travel_days="~5–6 días al Delta"),
@@ -103,13 +127,13 @@ UPSTREAM_STATIONS: tuple[StationConfig, ...] = (
     StationConfig(79, "Concordia", "uruguay", alert=11.00, evacuation=12.50, travel_days="~2–3 días al Delta"),
     StationConfig(81, "Concepción del Uruguay", "uruguay", alert=5.30, evacuation=6.30, travel_days="~1–2 días al Delta"),
     StationConfig(99, "Gualeguaychú", "uruguay", alert=3.50, evacuation=3.80, travel_days="~1 día al Delta"),
-    StationConfig(84, "Boca Gualeguaychú", "uruguay", alert=2.90, evacuation=3.10),
-    StationConfig(3280, "Nueva Palmira", "uruguay", note="dato horario"),
+    StationConfig(84, "Boca Gualeguaychú", "uruguay", alert=2.90, evacuation=3.10, travel_days="~12–24 hs al Delta"),
+    StationConfig(3280, "Nueva Palmira", "uruguay", note="dato horario", travel_days="en el día (frente al Delta)"),
     # Afluente cercano
-    StationConfig(46, "Puerto Ruiz (Río Gualeguay)", "tributary", alert=4.50, evacuation=5.00),
+    StationConfig(46, "Puerto Ruiz (Río Gualeguay)", "tributary", alert=4.50, evacuation=5.00, travel_days="en el día (afluente cercano)"),
     # Río de la Plata / Desembocadura (en vivo, refleja sudestadas)
-    StationConfig(52, "San Fernando", "plata", alert=3.00, evacuation=3.50),
-    StationConfig(85, "Buenos Aires (Río de la Plata)", "plata", alert=3.30, evacuation=3.90),
+    StationConfig(52, "San Fernando", "plata", alert=3.00, evacuation=3.50, travel_days="impacta en el Delta en horas"),
+    StationConfig(85, "Buenos Aires (Río de la Plata)", "plata", alert=3.30, evacuation=3.90, travel_days="impacta en el Delta en horas"),
 )
 
 
@@ -1038,272 +1062,658 @@ def parse_chat_ids(raw: str) -> list[str]:
     return [cid.strip() for cid in raw.split(",") if cid.strip()]
 
 
+def _fmt_comma(val: float, decimals: int = 2) -> str:
+    """Formatea números con coma decimal (estilo rioplatense)."""
+    return f"{val:.{decimals}f}".replace(".", ",")
+
+
+def _status_dot_class(color_class: str) -> str:
+    return {
+        "bad": "bg-accent",
+        "warn": "bg-warning",
+        "good": "bg-success",
+        "info": "bg-info",
+    }.get(color_class, "bg-light-outline dark:bg-dark-outline")
+
+
+def _render_station_card(info: dict) -> str:
+    """Renderiza una tarjeta de estación centrada: verde=normal, amarillo=alerta, rojo=evacuación."""
+    state = info.get("state", "nodata")
+    dot_cls = {
+        "evac": "bg-red-600 dark:bg-red-500",
+        "alert": "bg-yellow-500 dark:bg-yellow-400",
+        "normal": "bg-emerald-600 dark:bg-emerald-500",
+    }.get(state, "bg-light-outline dark:bg-dark-outline")
+    card_state_cls = {
+        "evac": "bg-red-500/15 dark:bg-red-500/20 border-red-500/50",
+        "alert": "bg-yellow-300/40 dark:bg-yellow-400/20 border-yellow-500/60",
+        "normal": "bg-emerald-500/10 dark:bg-emerald-500/15 border-emerald-500/35",
+    }.get(state, "bg-light-surface-container-low dark:bg-dark-surface-container border-light-outline-variant dark:border-dark-outline-variant")
+
+    if info["arrow"] == "⬆️":
+        trend_icon = "trending_up"
+        trend_text = "Creciendo"
+        trend_cls = "text-red-600 dark:text-red-400"
+    elif info["arrow"] == "⬇️":
+        trend_icon = "trending_down"
+        trend_text = "Bajando"
+        trend_cls = "text-sky-700 dark:text-sky-400"
+    elif info["arrow"] == "➡️":
+        trend_icon = "trending_flat"
+        trend_text = "Estable"
+        trend_cls = "text-emerald-700 dark:text-emerald-400"
+    else:
+        trend_icon = "horizontal_rule"
+        trend_text = "Sin dato"
+        trend_cls = "text-light-on-surface-variant dark:text-dark-on-surface-variant"
+
+    val_display = escape(info["val_str"].replace(".", ","))
+    diff_display = escape(info["diff_str"].replace(".", ",")) if info["diff_str"] else ""
+    diff_cls = (
+        "text-red-600 dark:text-red-400"
+        if state == "evac"
+        else "text-yellow-700 dark:text-yellow-300"
+        if state == "alert"
+        else "text-light-on-surface-variant dark:text-dark-on-surface-variant"
+    )
+    diff_html = (
+        f'<span class="font-mono text-mono-sm {diff_cls} ml-1 whitespace-nowrap">({diff_display})</span>'
+        if diff_display
+        else ""
+    )
+    sub_threshold = (
+        f'<div class="font-body text-body-sm text-light-on-surface dark:text-dark-on-surface">{escape(info["threshold_text"])}</div>'
+        if info.get("threshold_text")
+        else ""
+    )
+
+    dt_parts = [p.strip() for p in info.get("dt_str", "").split("•") if p.strip()]
+    if dt_parts:
+        dt_spans = "".join(
+            f'<span class="whitespace-nowrap">{escape(part)}</span>'
+            for part in dt_parts
+        )
+        sub_dt = (
+            f'<div class="flex flex-wrap items-center justify-center gap-x-2 gap-y-0.5 font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">'
+            f'  {dt_spans}'
+            f'</div>'
+        )
+    else:
+        sub_dt = ""
+
+    return (
+        f'<div class="{card_state_cls} border rounded-md p-gutter-md flex flex-col items-center text-center gap-gutter-xs">'
+        f'  <div class="flex items-center justify-center gap-gutter-xs font-title text-title-md text-light-on-surface dark:text-dark-on-surface">'
+        f'    <span class="inline-block w-2.5 h-2.5 rounded-full {dot_cls} shrink-0" aria-hidden="true"></span>'
+        f'    <span>{escape(info["name"])}</span>'
+        f'  </div>'
+        f'  <div class="inline-flex items-center justify-center gap-1 font-label text-label-sm {trend_cls}">'
+        f'    <span class="material-symbols-outlined text-body-md" aria-hidden="true">{trend_icon}</span>'
+        f'    <span>{trend_text}</span>'
+        f'  </div>'
+        f'  <div class="font-mono text-headline-md text-light-on-surface dark:text-dark-on-surface tabular-nums whitespace-nowrap">{val_display}{diff_html}</div>'
+        f'  {sub_threshold}'
+        f'  {sub_dt}'
+        f'</div>'
+    )
+
+
+def _compute_period_deltas(obs: list[dict]) -> list[tuple[str, float | None]]:
+    """Calcula la variación de altura en 24h, 48h y 72h respecto al último dato."""
+    if len(obs) < 2:
+        return [("Ayer", None), ("Hace 2 días", None), ("Hace 3 días", None)]
+    latest_dt = parse_iso_to_arg(obs[-1]["timestart"])
+    latest_val = float(obs[-1]["valor"])
+    parsed = [(parse_iso_to_arg(o["timestart"]), float(o["valor"])) for o in obs[:-1]]
+
+    results: list[tuple[str, float | None]] = []
+    labels = {24: "Ayer", 48: "Hace 2 días", 72: "Hace 3 días"}
+    for hours in (24, 48, 72):
+        target_dt = latest_dt - timedelta(hours=hours)
+        best_val = None
+        best_err = timedelta(hours=9)
+        for dt, val in parsed:
+            err = abs(dt - target_dt)
+            if err <= best_err:
+                best_err = err
+                best_val = val
+        results.append((labels[hours], (latest_val - best_val) if best_val is not None else None))
+    return results
+
+
+def _format_freshness(latest_dt: datetime, now_dt: datetime) -> tuple[str, bool]:
+    """Devuelve texto legible de antigüedad del dato y si está demorado (>= 36h)."""
+    mins = max(0, int((now_dt - latest_dt).total_seconds() // 60))
+    if mins < 60:
+        return f"hace {mins} min • vigente", False
+    hours = mins // 60
+    if hours < 36:
+        return f"hace {hours} h • vigente", False
+    return f"hace {hours} h • demorado", True
+
+
+def _render_evolution_svg(obs: list[dict], is_alert: bool, is_evac: bool) -> str:
+    """Genera un gráfico SVG liviano con la evolución de los últimos 7 días y líneas de umbral."""
+    if len(obs) < 2:
+        return '<div class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant py-gutter-md text-center">Sin suficientes datos para graficar</div>'
+
+    points = [(parse_iso_to_arg(o["timestart"]), float(o["valor"])) for o in obs]
+    vals = [v for _, v in points]
+    y_min = min(0.0, min(vals) - 0.25)
+    y_max = max(3.0, EVACUATION_LEVEL + 0.35, max(vals) + 0.25)
+    y_span = max(0.5, y_max - y_min)
+
+    w, h = 640, 200
+    pad_l, pad_r, pad_t, pad_b = 42, 16, 16, 26
+    plot_w = w - pad_l - pad_r
+    plot_h = h - pad_t - pad_b
+
+    t0 = points[0][0].timestamp()
+    t1 = points[-1][0].timestamp()
+    t_span = max(1.0, t1 - t0)
+
+    def x_pos(dt: datetime) -> float:
+        return pad_l + ((dt.timestamp() - t0) / t_span) * plot_w
+
+    def y_pos(val: float) -> float:
+        return pad_t + (1.0 - (val - y_min) / y_span) * plot_h
+
+    coords = [(x_pos(dt), y_pos(val)) for dt, val in points]
+    poly_pts = " ".join(f"{x:.1f},{y:.1f}" for x, y in coords)
+    area_pts = f"{coords[0][0]:.1f},{pad_t + plot_h:.1f} {poly_pts} {coords[-1][0]:.1f},{pad_t + plot_h:.1f}"
+
+    stroke_col = "#E11D48" if is_evac else ("#B45309" if is_alert else "#0F5257")
+    fill_col = "rgba(225,29,72,0.14)" if is_evac else ("rgba(180,83,9,0.14)" if is_alert else "rgba(15,82,87,0.14)")
+
+    y_alert = y_pos(ALERT_LEVEL)
+    y_evac = y_pos(EVACUATION_LEVEL)
+    last_x, last_y = coords[-1]
+    mid_dt = points[len(points) // 2][0]
+
+    return (
+        f'<svg viewBox="0 0 {w} {h}" class="w-full h-auto overflow-visible" role="img" aria-label="Evolución del nivel en los últimos días">'
+        f'  <line x1="{pad_l}" y1="{y_evac:.1f}" x2="{w - pad_r}" y2="{y_evac:.1f}" stroke="#E11D48" stroke-width="1.2" stroke-dasharray="4 4" />'
+        f'  <text x="{pad_l - 6}" y="{y_evac + 3:.1f}" text-anchor="end" fill="#E11D48" font-size="9" font-family="Space Mono, monospace">2,60</text>'
+        f'  <line x1="{pad_l}" y1="{y_alert:.1f}" x2="{w - pad_r}" y2="{y_alert:.1f}" stroke="#B45309" stroke-width="1.2" stroke-dasharray="4 4" />'
+        f'  <text x="{pad_l - 6}" y="{y_alert + 4:.1f}" text-anchor="end" fill="#B45309" font-size="9" font-family="Space Mono, monospace">2,30</text>'
+        f'  <line x1="{pad_l}" y1="{pad_t + plot_h}" x2="{w - pad_r}" y2="{pad_t + plot_h}" stroke="currentColor" stroke-opacity="0.2" stroke-width="1" />'
+        f'  <polygon points="{area_pts}" fill="{fill_col}" />'
+        f'  <polyline fill="none" stroke="{stroke_col}" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" points="{poly_pts}" />'
+        f'  <circle cx="{last_x:.1f}" cy="{last_y:.1f}" r="4.5" fill="{stroke_col}" />'
+        f'  <text x="{pad_l}" y="{h - 6}" text-anchor="start" fill="currentColor" fill-opacity="0.65" font-size="10" font-family="Space Mono, monospace">{points[0][0].strftime("%d/%m")}</text>'
+        f'  <text x="{pad_l + plot_w / 2:.1f}" y="{h - 6}" text-anchor="middle" fill="currentColor" fill-opacity="0.65" font-size="10" font-family="Space Mono, monospace">{mid_dt.strftime("%d/%m")}</text>'
+        f'  <text x="{w - pad_r}" y="{h - 6}" text-anchor="end" fill="currentColor" fill-opacity="0.65" font-size="10" font-family="Space Mono, monospace">{points[-1][0].strftime("%d/%m %H:%M")}</text>'
+        f'</svg>'
+    )
+
+
+def _render_history_block(
+    history_obs: list[dict],
+    fallback_obs: list[dict],
+    is_alert: bool,
+    is_evac: bool,
+    now_dt: datetime,
+) -> str:
+    """Genera el bloque interactivo de histórico con selector 1D / 7D / 30D."""
+    base_obs = history_obs if len(history_obs) >= 2 else fallback_obs
+    if len(base_obs) < 2:
+        return ""
+
+    ranges = (("1d", "1D", 1), ("7d", "7D", 7), ("30d", "30D", 30))
+    buttons_html = []
+    panels_html = []
+
+    for key, label, days in ranges:
+        cutoff = now_dt - timedelta(days=days)
+        sliced = [o for o in base_obs if parse_iso_to_arg(o["timestart"]) >= cutoff]
+        if len(sliced) < 2:
+            sliced = base_obs
+
+        vals = [float(o["valor"]) for o in sliced]
+        min_v, max_v, avg_v = min(vals), max(vals), sum(vals) / len(vals)
+        svg = _render_evolution_svg(sliced, is_alert=is_alert, is_evac=is_evac)
+        active = key == "7d"
+
+        btn_cls = (
+            "bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary"
+            if active
+            else "bg-light-surface-container-lowest dark:bg-dark-surface-container-low text-light-on-surface-variant dark:text-dark-on-surface-variant border border-light-outline-variant dark:border-dark-outline-variant"
+        )
+        buttons_html.append(
+            f'<button type="button" data-hist-btn="{key}" aria-pressed="{str(active).lower()}" '
+            f'class="hist-tab px-gutter-sm py-gutter-xs rounded font-mono text-mono-sm transition-colors duration-state-change ease-state-change {btn_cls}">{label}</button>'
+        )
+
+        hidden_attr = "" if active else " hidden"
+        panels_html.append(
+            f'<div data-hist-panel="{key}"{hidden_attr} class="flex flex-col gap-gutter-sm">'
+            f'  {svg}'
+            f'  <div class="grid grid-cols-3 gap-gutter-sm">'
+            f'    <div class="bg-light-surface-container-lowest dark:bg-dark-surface-container-low rounded p-gutter-xs text-center">'
+            f'      <span class="block font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Mínimo</span>'
+            f'      <span class="font-mono text-mono-sm text-light-on-surface dark:text-dark-on-surface tabular-nums">{_fmt_comma(min_v)} m</span>'
+            f'    </div>'
+            f'    <div class="bg-light-surface-container-lowest dark:bg-dark-surface-container-low rounded p-gutter-xs text-center">'
+            f'      <span class="block font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Promedio</span>'
+            f'      <span class="font-mono text-mono-sm text-light-on-surface dark:text-dark-on-surface tabular-nums">{_fmt_comma(avg_v)} m</span>'
+            f'    </div>'
+            f'    <div class="bg-light-surface-container-lowest dark:bg-dark-surface-container-low rounded p-gutter-xs text-center">'
+            f'      <span class="block font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Máximo</span>'
+            f'      <span class="font-mono text-mono-sm text-light-on-surface dark:text-dark-on-surface tabular-nums">{_fmt_comma(max_v)} m</span>'
+            f'    </div>'
+            f'  </div>'
+            f'</div>'
+        )
+
+    return (
+        f'<div class="bg-light-surface-container-low dark:bg-dark-surface-container rounded-md p-gutter-md flex flex-col gap-gutter-sm">'
+        f'  <div class="flex flex-wrap items-center justify-between gap-gutter-sm">'
+        f'    <div>'
+        f'      <span class="font-title text-title-md text-light-on-surface dark:text-dark-on-surface">Histórico de Villa Paranacito</span>'
+        f'      <span class="block font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Alerta 2,30 m • Evac. 2,60 m</span>'
+        f'    </div>'
+        f'    <div class="flex items-center gap-gutter-xs">{"".join(buttons_html)}</div>'
+        f'  </div>'
+        f'  {"".join(panels_html)}'
+        f'</div>'
+    )
+
+
 def build_html_page(
     main_obs: list[dict],
     all_obs: dict[int, list[dict]],
     wx: dict,
     siga: dict | None = None,
     hid: dict | None = None,
+    history_obs: list[dict] | None = None,
 ) -> str:
-    """Genera una página web liviana y fácil de leer desde el celular para GitHub Pages."""
-    now_arg = datetime.now(ARG_TZ).strftime("%d/%m/%Y %H:%M hs")
+    """Genera la página web estática (diseño Alerta Río — High-Contrast Hydro)."""
+    now_dt = datetime.now(ARG_TZ)
+    now_arg = now_dt.strftime("%d/%m/%Y %H:%M hs")
 
+    emergency_banner_html = ""
     if main_obs:
         latest = main_obs[-1]
         previous = main_obs[-2] if len(main_obs) >= 2 else None
         current_val = float(latest["valor"])
         prev_val = float(previous["valor"]) if previous else None
         main_diff = (current_val - prev_val) if prev_val is not None else None
-        latest_dt_str = parse_iso_to_arg(latest["timestart"]).strftime("%d/%m/%Y %H:%M hs")
+        latest_dt = parse_iso_to_arg(latest["timestart"])
+        latest_dt_str = latest_dt.strftime("%d/%m %H:%M hs")
+        freshness_txt, is_stale = _format_freshness(latest_dt, now_dt)
 
         if current_val >= EVACUATION_LEVEL:
-            status_class, status_text = "bad", f"🚨 EVACUACIÓN (≥ {EVACUATION_LEVEL:.2f} m)"
+            badge_cls = "bg-light-error-container text-light-on-error-container dark:bg-dark-error-container dark:text-dark-on-error-container"
+            badge_icon = "emergency_home"
+            status_text = f"Evacuación • ≥ {_fmt_comma(EVACUATION_LEVEL)} m"
+            bar_fill_cls = "bg-accent"
+            emergency_banner_html = (
+                '<div role="alert" class="bg-light-error-container dark:bg-dark-error-container text-light-on-error-container dark:text-dark-on-error-container border border-accent/40 rounded-lg px-gutter-md py-gutter-md flex items-start gap-gutter-sm">'
+                '  <span class="material-symbols-outlined text-headline-md shrink-0" aria-hidden="true">emergency_home</span>'
+                '  <div class="flex flex-col gap-gutter-xs">'
+                '    <span class="font-title text-title-md">Nivel de evacuación alcanzado en Villa Paranacito</span>'
+                '    <span class="font-body text-body-sm">Seguir siempre las indicaciones oficiales de Prefectura Naval Argentina y Defensa Civil.</span>'
+                '  </div>'
+                '</div>'
+            )
         elif current_val >= ALERT_LEVEL:
-            status_class, status_text = "warn", f"⚠️ ALERTA (desde {ALERT_LEVEL:.2f} m)"
+            badge_cls = "bg-yellow-300/45 text-yellow-950 dark:bg-yellow-400/20 dark:text-yellow-200"
+            badge_icon = "warning"
+            status_text = f"Alerta • ≥ {_fmt_comma(ALERT_LEVEL)} m"
+            bar_fill_cls = "bg-yellow-500"
+            emergency_banner_html = (
+                '<div role="alert" class="bg-yellow-300/40 text-yellow-950 dark:bg-yellow-400/20 dark:text-yellow-200 border border-yellow-500/50 rounded-lg px-gutter-md py-gutter-md flex items-start gap-gutter-sm">'
+                '  <span class="material-symbols-outlined text-headline-md shrink-0" aria-hidden="true">warning</span>'
+                '  <div class="flex flex-col gap-gutter-xs">'
+                '    <span class="font-title text-title-md">Nivel de alerta alcanzado en Villa Paranacito</span>'
+                '    <span class="font-body text-body-sm">Mantener precaución y seguir los avisos de Prefectura Naval Argentina y Defensa Civil.</span>'
+                '  </div>'
+                '</div>'
+            )
         elif current_val <= LOW_WATER_LEVEL:
-            status_class, status_text = "info", f"⬇️ AGUAS BAJAS (≤ {LOW_WATER_LEVEL:.2f} m)"
+            badge_cls = "bg-info-container text-on-info-container"
+            badge_icon = "water_drop"
+            status_text = f"Aguas bajas • ≤ {_fmt_comma(LOW_WATER_LEVEL)} m"
+            bar_fill_cls = "bg-info"
         else:
-            status_class, status_text = "good", f"🟢 NORMAL (alerta desde {ALERT_LEVEL:.2f} m)"
+            badge_cls = "bg-success-container text-on-success-container"
+            badge_icon = "check_circle"
+            status_text = f"Normal • Alerta {_fmt_comma(ALERT_LEVEL)} m"
+            bar_fill_cls = "bg-light-primary dark:bg-dark-primary"
 
         if main_diff is None:
-            trend_text = "Sin dato previo"
+            trend_icon, trend_cls, trend_text = "horizontal_rule", "text-light-on-surface-variant dark:text-dark-on-surface-variant", "Sin dato previo"
         elif main_diff > 0.005:
-            trend_text = f"⬆️ CRECE (+{main_diff:.2f} m)"
+            trend_icon, trend_cls, trend_text = "trending_up", "text-warning", f"Crece (+{_fmt_comma(main_diff)} m)"
         elif main_diff < -0.005:
-            trend_text = f"⬇️ BAJA ({main_diff:.2f} m)"
+            trend_icon, trend_cls, trend_text = "trending_down", "text-info", f"Baja ({_fmt_comma(main_diff)} m)"
         else:
-            trend_text = "➡️ ESTABLE"
+            trend_icon, trend_cls, trend_text = "trending_flat", "text-success", "Estable"
 
-        pct = max(0, min(100, round((current_val / 3.0) * 100)))
-        history_html = "".join(
-            f'<div class="chip"><span>{parse_iso_to_arg(o["timestart"]).strftime("%d/%m • %H:%M")}</span>'
-            f'<strong>{float(o["valor"]):.2f} m</strong></div>'
-            for o in main_obs[-4:]
+        pct = max(0.0, min(100.0, (current_val / 4.0) * 100.0))
+        deltas_html = "".join(
+            f'<div class="bg-light-surface-container-low dark:bg-dark-surface-container rounded p-gutter-sm flex flex-col items-center gap-gutter-xs">'
+            f'  <span class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">{lbl}</span>'
+            f'  <span class="font-mono text-mono-md {("text-warning" if d is not None and d > 0.02 else ("text-info" if d is not None and d < -0.02 else "text-light-on-surface dark:text-dark-on-surface"))} tabular-nums">{("+" if d > 0 else "") + _fmt_comma(d) + " m" if d is not None else "s/d"}</span>'
+            f'</div>'
+            for lbl, d in _compute_period_deltas(main_obs)
+        )
+        evolution_svg = _render_history_block(
+            history_obs or main_obs,
+            main_obs,
+            is_alert=current_val >= ALERT_LEVEL,
+            is_evac=current_val >= EVACUATION_LEVEL,
+            now_dt=now_dt,
+        )
+        recent_obs = main_obs[-4:]
+        history_tiles = []
+        for idx, obs_item in enumerate(recent_obs):
+            is_last = idx == len(recent_obs) - 1
+            tile_bg = (
+                "bg-light-secondary-container dark:bg-dark-secondary-container"
+                if is_last
+                else "bg-light-surface-container-low dark:bg-dark-surface-container"
+            )
+            tile_txt = (
+                "text-light-on-secondary-container dark:text-dark-on-secondary-container"
+                if is_last
+                else "text-light-on-surface dark:text-dark-on-surface"
+            )
+            tile_sub = (
+                "text-light-on-secondary-container dark:text-dark-on-secondary-container opacity-80"
+                if is_last
+                else "text-light-on-surface-variant dark:text-dark-on-surface-variant"
+            )
+            dt_lbl = parse_iso_to_arg(obs_item["timestart"]).strftime("%d/%m %H:%M")
+            val_lbl = _fmt_comma(float(obs_item["valor"]))
+            history_tiles.append(
+                f'<div class="{tile_bg} rounded p-gutter-sm flex flex-col items-center gap-gutter-xs">'
+                f'  <span class="font-mono text-mono-sm {tile_sub} tabular-nums">{dt_lbl}</span>'
+                f'  <span class="font-mono text-mono-md {tile_txt} tabular-nums">{val_lbl} m</span>'
+                f'</div>'
+            )
+        history_html = "".join(history_tiles)
+        wa_text = (
+            f"🌊 Villa Paranacito: {_fmt_comma(current_val)} m "
+            f"({status_text} • {trend_text}) — {latest_dt_str}."
         )
     else:
         current_val = 0.0
         main_diff = None
         latest_dt_str = "Sin datos recientes"
-        status_class, status_text = "nodata", "Sin datos del INA"
-        trend_text = "—"
-        pct = 0
-        history_html = '<div class="muted" style="grid-column:1/-1">Sin registros recientes</div>'
+        freshness_txt, is_stale = "sin datos", True
+        badge_cls = "bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant"
+        badge_icon = "help"
+        status_text = "Sin datos del INA"
+        bar_fill_cls = "bg-light-outline dark:bg-dark-outline"
+        trend_icon, trend_cls, trend_text = "horizontal_rule", "text-light-on-surface-variant dark:text-dark-on-surface-variant", "—"
+        pct = 0.0
+        deltas_html = ""
+        evolution_svg = ""
+        history_html = '<div class="col-span-2 sm:col-span-4 font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant text-center py-gutter-sm">Sin registros recientes</div>'
+        wa_text = "🌊 Alerta Río Villa Paranacito — Monitor en vivo"
+
+    wa_share_url = f"https://wa.me/?text={urllib.parse.quote(wa_text + ' https://fsosaleonetti.github.io/paranacito-bot/')}"
+    freshness_cls = "text-warning" if is_stale else "text-success"
 
     grouped_cards: dict[str, list[str]] = {"iguazu": [], "parana": [], "uruguay": [], "tributary": [], "plata": []}
     upstream_states: dict[str, list[str]] = {"evac": [], "alert": [], "normal": [], "nodata": []}
 
+    main_color_hex = (
+        "#DC2626"
+        if main_obs and current_val >= EVACUATION_LEVEL
+        else "#EAB308"
+        if main_obs and current_val >= ALERT_LEVEL
+        else "#0369A1"
+        if main_obs and current_val <= LOW_WATER_LEVEL
+        else "#16A34A"
+        if main_obs
+        else "#74777F"
+    )
+    map_markers: list[dict] = [
+        {
+            "id": 43,
+            "name": "Villa Paranacito",
+            "lat": STATION_COORDS[43][0],
+            "lon": STATION_COORDS[43][1],
+            "val": f"{_fmt_comma(current_val)} m" if main_obs else "sin datos",
+            "status": status_text,
+            "trend": trend_text,
+            "dt": latest_dt_str,
+            "color": main_color_hex,
+            "main": True,
+        }
+    ]
+    state_hex = {"evac": "#DC2626", "alert": "#EAB308", "normal": "#16A34A", "nodata": "#74777F"}
+
     for cfg in UPSTREAM_STATIONS:
         info = get_station_summary(cfg, all_obs.get(cfg.series_id, []))
         upstream_states[info["state"]].append(cfg.name)
-        sub_threshold = f'<div class="sub">{escape(info["threshold_text"])}</div>' if info["threshold_text"] else ""
-        sub_dt = f'<div class="sub muted">{escape(info["dt_str"])}</div>' if info["dt_str"] else ""
-        diff_badge = f'<span class="diff">{escape(info["diff_str"])}</span>' if info["diff_str"] else ""
-        card_html = (
-            f'<div class="station {info["color_class"]}">'
-            f'  <div class="station-top">'
-            f'    <span class="station-name">{info["color"]}{info["arrow"]} {escape(info["name"])}</span>'
-            f'    <span class="station-val">{escape(info["val_str"])} {diff_badge}</span>'
-            f'  </div>'
-            f'  {sub_threshold}'
-            f'  {sub_dt}'
-            f'</div>'
-        )
-        grouped_cards[cfg.group].append(card_html)
+        grouped_cards[cfg.group].append(_render_station_card(info))
+        if cfg.series_id in STATION_COORDS:
+            lat, lon = STATION_COORDS[cfg.series_id]
+            map_markers.append(
+                {
+                    "id": cfg.series_id,
+                    "name": info["name"],
+                    "lat": lat,
+                    "lon": lon,
+                    "val": info["val_str"].replace(".", ","),
+                    "status": info["threshold_text"] or "Sin alerta",
+                    "trend": info["diff_str"].replace(".", ","),
+                    "dt": info["dt_str"],
+                    "color": state_hex.get(info["state"], "#74777F"),
+                    "main": False,
+                }
+            )
+    map_markers_json = json.dumps(map_markers, ensure_ascii=False).replace("</", "<\\/")
+    if CARTO_API_KEY:
+        tile_url = f"https://{{s}}.basemaps.cartocdn.com/rastertiles/voyager/{{z}}/{{x}}/{{y}}{{r}}.png?key={urllib.parse.quote(CARTO_API_KEY)}"
+        tile_attr = "&copy; OpenStreetMap contributors, &copy; CARTO"
+    else:
+        tile_url = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+        tile_attr = "&copy; OpenStreetMap contributors"
 
-    risk_badge, risk_detail = estimate_surge_risk(current_val, main_diff, all_obs, upstream_states, wx)
+    risk_badge_raw, risk_detail = estimate_surge_risk(current_val, main_diff, all_obs, upstream_states, wx)
+    if "ALTO" in risk_badge_raw:
+        risk_pill_cls = "bg-light-error-container text-light-on-error-container dark:bg-dark-error-container dark:text-dark-on-error-container"
+        risk_icon = "warning"
+        risk_label = "Alto"
+    elif "MEDIO" in risk_badge_raw:
+        risk_pill_cls = "bg-warning-container text-on-warning-container"
+        risk_icon = "schedule"
+        risk_label = "Medio"
+    else:
+        risk_pill_cls = "bg-success-container text-on-success-container"
+        risk_icon = "verified_user"
+        risk_label = "Bajo"
+
     summary = build_plain_summary(current_val, main_diff, upstream_states, wx) if main_obs else "Sin datos oficiales del INA en este momento."
 
+    # Clima y Sudestada
     if wx.get("available"):
-        plata_rising = any(
-            (get_station_diff(all_obs.get(sid, [])) or 0.0) >= 0.08
-            for sid in (52, 85)
-        )
-        se_reason_html = ""
+        plata_rising = any((get_station_diff(all_obs.get(sid, [])) or 0.0) >= 0.08 for sid in (52, 85))
         if wx["sudestada_risk"]:
-            se_html = '<span class="pill bad">⚠️ Con riesgo de sudestada hoy (viento SE/S)</span>'
+            se_badge_cls = "bg-light-error-container text-light-on-error-container dark:bg-dark-error-container dark:text-dark-on-error-container"
+            se_badge_txt = "Riesgo de sudestada hoy"
             peak_spd = max(wx["wind_speed"], wx["max_se_speed"])
             peak_gst = max(wx["wind_gusts"], wx["max_se_gusts"])
-            motivo = f"Viento del {escape(wx['wind_dir'])} hasta {peak_spd:.0f} km/h (ráf. {peak_gst:.0f} km/h)"
+            se_note = f"Viento del {wx['wind_dir']} hasta {peak_spd:.0f} km/h (ráf. {peak_gst:.0f} km/h)"
             if plata_rising:
-                motivo += " + Río de la Plata en alza"
-            se_reason_html = f'<div class="sub muted" style="padding-left:0;margin-top:4px">{motivo}.</div>'
+                se_note += " + Río de la Plata en alza"
         elif wx["sudestada_72h"]:
-            se_html = '<span class="pill warn">🟡 Posible viento SE/S en 48–72 hs</span>'
-            motivo = f"Ráfagas previstas del SE/S de hasta {wx['max_se_gusts']:.0f} km/h en 48–72 hs"
-            se_reason_html = f'<div class="sub muted" style="padding-left:0;margin-top:4px">{motivo}.</div>'
+            se_badge_cls = "bg-warning-container text-on-warning-container"
+            se_badge_txt = "Posible SE/S en 48–72 hs"
+            se_note = f"Ráfagas previstas del SE/S de hasta {wx['max_se_gusts']:.0f} km/h en 48–72 hs"
         else:
-            se_html = '<span class="pill good">🟢 Sin sudestada prevista (3 días)</span>'
+            se_badge_cls = "bg-success-container text-on-success-container"
+            se_badge_txt = "Sin sudestada (3 días)"
+            se_note = ""
 
-        weather_html = (
-            f'<div class="sub muted" style="padding-left:0;margin-bottom:8px">Modelo meteorológico (Open-Meteo) — referencia zonal</div>'
-            f'<div class="wx-grid">'
-            f'  <div><span class="label">Ahora</span><strong>{wx["temp"]:.0f}°C</strong> • Viento {escape(wx["wind_dir"])} {wx["wind_speed"]:.0f} km/h (ráf. {wx["wind_gusts"]:.0f})</div>'
-            f'  <div><span class="label">Pronóstico lluvia 24 hs</span><strong>{wx["rain_24h"]:.1f} mm</strong> (prob. {wx["prob_24h"]}%)</div>'
-            f'  <div><span class="label">Próximos 3 días</span><strong>{wx["rain_72h"]:.1f} mm</strong> (prob. {wx["prob_72h"]}%)</div>'
-            f'</div>'
-            f'<div style="margin-top:10px">{se_html}{se_reason_html}</div>'
-        )
+        wx_now_main = f"{wx['temp']:.0f}°C • {escape(wx['wind_dir'])} {wx['wind_speed']:.0f} km/h"
+        wx_now_sub = f"Ráfagas {wx['wind_gusts']:.0f} km/h"
+        wx_rain_main = f"{_fmt_comma(wx['rain_24h'], 1)} mm / {_fmt_comma(wx['rain_72h'], 1)} mm"
+        wx_rain_sub = f"Prob. máx. {max(wx['prob_24h'], wx['prob_72h'])}%"
     else:
-        weather_html = '<p class="muted">Sin datos meteorológicos disponibles en este momento.</p>'
+        se_badge_cls = "bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant"
+        se_badge_txt = "Sin datos meteo"
+        se_note = ""
+        wx_now_main, wx_now_sub = "Sin datos", "Open-Meteo no disponible"
+        wx_rain_main, wx_rain_sub = "—", "—"
 
-    local_sensors = []
     if siga and siga.get("available"):
-        t_txt = f"{siga['temp']:.1f}°C" if siga["temp"] is not None else "—"
+        t_txt = f"{_fmt_comma(siga['temp'], 1)}°C" if siga["temp"] is not None else "—"
         h_txt = f"{siga['humidity']:.0f}%" if siga["humidity"] is not None else "—"
-        local_sensors.append(
-            f'<div class="station good">'
-            f'  <div class="station-top"><span class="station-name">📡 Estación Automática INTA (Cerro)</span>'
-            f'  <span class="station-val">{escape(t_txt)} • {escape(h_txt)} HR</span></div>'
-            f'  <div class="sub">Lluvia caída hoy: <strong>{siga["rain_today"]:.1f} mm</strong></div>'
-            f'  <div class="sub muted">Coop. Agrícola Productores del Delta • {escape(siga["time_label"])}</div>'
-            f'</div>'
-        )
+        siga_main = f"{t_txt} • {h_txt} HR"
+        siga_sub = f"Lluvia hoy: {_fmt_comma(siga['rain_today'], 1)} mm"
+    else:
+        siga_main = "No disponible"
+        siga_sub = "INTA SIGA (Cerro)"
+
+    hid_block = ""
     if hid and hid.get("available"):
         max_mm = hid.get("max_mm")
-        if max_mm is None:
-            rain_cls = ""
-            max_badge = "s/d"
-        elif max_mm >= 60:
-            rain_cls = "bad"
-            max_badge = f"Máx. {max_mm:.1f} mm"
-        elif max_mm >= 25:
-            rain_cls = "warn"
-            max_badge = f"Máx. {max_mm:.1f} mm"
-        else:
-            rain_cls = "good"
-            max_badge = f"Máx. {max_mm:.1f} mm" if max_mm > 0 else "0.0 mm"
-
+        max_badge = f"Máx. hoy: {_fmt_comma(max_mm, 1)} mm" if max_mm is not None else "Máx. hoy: s/d"
         cleaned_hid = clean_hidraulica_names(hid["stations"])
         valid_hid = [(name, mm) for name, mm in cleaned_hid if mm is not None]
         display_hid = valid_hid if valid_hid else cleaned_hid
-        rain_items = "".join(
-            f'<div class="rain-item"><span>{escape(name)}</span>'
-            f'<strong>{f"{mm:.1f} mm" if mm is not None else "s/d"}</strong></div>'
+        rain_cards = "".join(
+            f'<div class="bg-light-surface-container-lowest dark:bg-dark-surface-container-low rounded p-gutter-sm flex flex-col gap-gutter-xs">'
+            f'  <span class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant truncate">{escape(name)}</span>'
+            f'  <span class="font-mono text-mono-sm text-light-on-surface dark:text-dark-on-surface tabular-nums">{f"{_fmt_comma(mm, 1)} mm" if mm is not None else "s/d"}</span>'
+            f'</div>'
             for name, mm in display_hid
         )
-        local_sensors.append(
-            f'<div class="station {rain_cls}">'
-            f'  <div class="station-top"><span class="station-name">💧 Red Pluviométrica (Hidráulica ER)</span>'
-            f'  <span class="station-val">{escape(max_badge)}</span></div>'
-            f'  <div class="rain-grid">{rain_items}</div>'
-            f'  <div class="sub muted">Registros diarios de Islas del Ibicuy (Prefectura / Comisaría / Destacamento)</div>'
+        hid_block = (
+            f'<div class="bg-light-surface-container-low dark:bg-dark-surface-container rounded-md p-gutter-md flex flex-col gap-gutter-sm">'
+            f'  <div class="flex flex-wrap items-center justify-between gap-gutter-sm">'
+            f'    <div class="flex items-center gap-gutter-sm">'
+            f'      <span class="material-symbols-outlined text-title-md text-info" aria-hidden="true">rainy</span>'
+            f'      <span class="font-title text-title-md text-light-on-surface dark:text-dark-on-surface">Red Pluviométrica Hidráulica ER (Islas del Ibicuy)</span>'
+            f'    </div>'
+            f'    <span class="font-mono text-mono-sm text-light-on-surface dark:text-dark-on-surface tabular-nums">{escape(max_badge)}</span>'
+            f'  </div>'
+            f'  <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-gutter-sm">{rain_cards}</div>'
             f'</div>'
         )
-    if local_sensors:
-        weather_html += '<div style="margin-top:12px">' + "".join(local_sensors) + "</div>"
+
+    se_note_html = (
+        f'<p class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">{escape(se_note)}.</p>'
+        if se_note
+        else ""
+    )
 
     return f"""<!DOCTYPE html>
 <html lang="es">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="referrer" content="no-referrer">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src https://abacus.jasoncameron.dev; base-uri 'none'; form-action 'none';">
+  <meta name="referrer" content="strict-origin-when-cross-origin">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' https://cdn.tailwindcss.com https://unpkg.com; style-src 'unsafe-inline' https://fonts.googleapis.com https://unpkg.com; font-src https://fonts.gstatic.com; img-src 'self' data: https://*.basemaps.cartocdn.com https://tile.openstreetmap.org; connect-src https://abacus.jasoncameron.dev; base-uri 'none'; form-action 'none';">
   <meta name="author" content="Fabricio Agustín Sosa Leonetti">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🌊</text></svg>">
   <title>Alerta Río — Villa Paranacito</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="">
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script>
+    tailwind.config = {{
+      darkMode: 'class',
+      theme: {{
+        extend: {{
+          colors: {{
+            'accent': '#E11D48',
+            'success': '#15803D',
+            'on-success': '#FFFFFF',
+            'success-container': '#DCFCE7',
+            'on-success-container': '#14532D',
+            'warning': '#B45309',
+            'on-warning': '#FFFFFF',
+            'warning-container': '#FEF3C7',
+            'on-warning-container': '#78350F',
+            'info': '#0369A1',
+            'on-info': '#FFFFFF',
+            'info-container': '#E0F2FE',
+            'on-info-container': '#0C4A6E',
+            'light-primary': '#003A3E',
+            'light-on-primary': '#FFFFFF',
+            'light-primary-container': '#0F5257',
+            'light-on-primary-container': '#E0F7F8',
+            'light-secondary': '#4D6264',
+            'light-on-secondary': '#FFFFFF',
+            'light-secondary-container': '#D0E7E9',
+            'light-on-secondary-container': '#1F3436',
+            'light-error': '#BA1A1A',
+            'light-error-container': '#FFDAD6',
+            'light-on-error-container': '#93000A',
+            'light-surface': '#F4FAFA',
+            'light-surface-container-lowest': '#FFFFFF',
+            'light-surface-container-low': '#EFF5F5',
+            'light-surface-container': '#E9EFEF',
+            'light-surface-container-high': '#E3E9E9',
+            'light-on-surface': '#161D1D',
+            'light-on-surface-variant': '#404849',
+            'light-outline': '#707979',
+            'light-outline-variant': '#BFC8C9',
+            'dark-primary': '#96D0D6',
+            'dark-on-primary': '#00363A',
+            'dark-primary-container': '#0F5257',
+            'dark-on-primary-container': '#E0F7F8',
+            'dark-secondary-container': '#384D4F',
+            'dark-on-secondary-container': '#D0E7E9',
+            'dark-error': '#FFB4AB',
+            'dark-error-container': '#93000A',
+            'dark-on-error-container': '#FFDAD6',
+            'dark-surface': '#0E1415',
+            'dark-surface-container-lowest': '#090F10',
+            'dark-surface-container-low': '#161D1D',
+            'dark-surface-container': '#1A2121',
+            'dark-surface-container-high': '#252B2B',
+            'dark-on-surface': '#DEE4E4',
+            'dark-on-surface-variant': '#BFC8C9',
+            'dark-outline': '#899293',
+            'dark-outline-variant': '#404849'
+          }},
+          borderRadius: {{
+            'sm': '4px', 'DEFAULT': '8px', 'md': '8px', 'lg': '12px', 'xl': '16px', 'full': '9999px'
+          }},
+          spacing: {{
+            'gutter-xs': '4px', 'gutter-sm': '8px', 'gutter-md': '16px', 'gutter-lg': '24px', 'gutter-xl': '32px'
+          }},
+          fontFamily: {{
+            'display': ['"Space Grotesk"', 'sans-serif'],
+            'headline': ['"Space Grotesk"', 'sans-serif'],
+            'title': ['"Space Grotesk"', 'sans-serif'],
+            'body': ['"Instrument Sans"', 'sans-serif'],
+            'label': ['"Instrument Sans"', 'sans-serif'],
+            'mono': ['"Space Mono"', 'monospace']
+          }},
+          fontSize: {{
+            'display-lg': ['56px', {{ lineHeight: '60px', letterSpacing: '-1.5px', fontWeight: '700' }}],
+            'display-lg-mobile': ['32px', {{ lineHeight: '36px', letterSpacing: '-0.75px', fontWeight: '700' }}],
+            'headline-lg': ['28px', {{ lineHeight: '34px', letterSpacing: '-0.5px', fontWeight: '700' }}],
+            'headline-md': ['20px', {{ lineHeight: '26px', letterSpacing: '-0.25px', fontWeight: '600' }}],
+            'title-md': ['16px', {{ lineHeight: '22px', letterSpacing: '0px', fontWeight: '600' }}],
+            'body-md': ['15px', {{ lineHeight: '22px', letterSpacing: '0px', fontWeight: '400' }}],
+            'body-sm': ['13px', {{ lineHeight: '19px', letterSpacing: '0px', fontWeight: '400' }}],
+            'label-lg': ['14px', {{ lineHeight: '20px', letterSpacing: '0px', fontWeight: '600' }}],
+            'label-sm': ['12px', {{ lineHeight: '16px', letterSpacing: '0.2px', fontWeight: '600' }}],
+            'mono-md': ['15px', {{ lineHeight: '20px', letterSpacing: '0px', fontWeight: '700' }}],
+            'mono-sm': ['12px', {{ lineHeight: '16px', letterSpacing: '0px', fontWeight: '400' }}]
+          }},
+          transitionDuration: {{ 'state-change': '120ms', 'surface-enter': '220ms' }},
+          transitionTimingFunction: {{ 'state-change': 'ease-out', 'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)' }}
+        }}
+      }}
+    }};
+  </script>
+  <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;600&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&display=block" rel="stylesheet">
   <style>
-    :root {{
-      --bg: #f1f5f9; --card: #ffffff; --surface: #f8fafc; --text: #0f172a; --muted: #475569;
-      --border: #cbd5e1; --good: #16a34a; --warn: #d97706; --bad: #dc2626; --accent: #0369a1;
-      --pill-bg: #e2e8f0;
-      --good-bg: #dcfce7; --good-fg: #166534;
-      --warn-bg: #fef3c7; --warn-fg: #92400e;
-      --bad-bg: #fee2e2; --bad-fg: #991b1b;
-      --info-bg: #e0f2fe; --info-fg: #075985;
-    }}
-    [data-theme="dark"] {{
-      --bg: #0f172a; --card: #1e293b; --surface: #0f172a; --text: #f1f5f9; --muted: #94a3b8;
-      --border: #334155; --good: #22c55e; --warn: #f59e0b; --bad: #ef4444; --accent: #38bdf8;
-      --pill-bg: #334155;
-      --good-bg: rgba(34,197,94,.18); --good-fg: #86efac;
-      --warn-bg: rgba(245,158,11,.2); --warn-fg: #fcd34d;
-      --bad-bg: rgba(239,68,68,.22); --bad-fg: #fca5a5;
-      --info-bg: rgba(56,189,248,.2); --info-fg: #7dd3fc;
-    }}
-    * {{ box-sizing: border-box; }}
-    body {{
-      margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-      background: var(--bg); color: var(--text); line-height: 1.45; padding: 16px;
-      transition: background .2s, color .2s;
-    }}
-    .wrap {{ max-width: 680px; margin: 0 auto; }}
-    header {{ text-align: center; margin-bottom: 16px; }}
-    header h1 {{ margin: 0; font-size: 1.4rem; }}
-    header p {{ margin: 4px 0 0; color: var(--muted); font-size: 0.9rem; }}
-    .header-meta {{
-      margin-top: 10px; display: flex; align-items: center; justify-content: center;
-      gap: 10px; flex-wrap: wrap;
-    }}
-    .dev-badge {{
-      font-size: 0.84rem; font-weight: 600; color: var(--muted);
-      background: var(--card); border: 1px solid var(--border);
-      padding: 6px 12px; border-radius: 999px;
-    }}
-    .theme-btn {{
-      border: 1px solid var(--border); background: var(--card); color: var(--text);
-      padding: 6px 12px; border-radius: 999px; font-size: 0.84rem; font-weight: 600; cursor: pointer;
-    }}
-    .theme-btn:focus-visible, .cta:focus-visible {{
-      outline: 2px solid var(--accent); outline-offset: 2px;
-    }}
-    .card {{
-      background: var(--card); border: 1px solid var(--border);
-      border-radius: 14px; padding: 16px; margin-bottom: 14px;
-    }}
-    .hero-val {{ font-size: 2.6rem; font-weight: 800; letter-spacing: -1px; line-height: 1.1; margin: 4px 0; }}
-    .pill {{
-      display: inline-block; padding: 4px 10px; border-radius: 999px;
-      font-weight: 600; font-size: 0.88rem; background: var(--pill-bg);
-    }}
-    .pill.good {{ background: var(--good-bg); color: var(--good-fg); }}
-    .pill.warn {{ background: var(--warn-bg); color: var(--warn-fg); }}
-    .pill.bad {{ background: var(--bad-bg); color: var(--bad-fg); }}
-    .pill.info {{ background: var(--info-bg); color: var(--info-fg); }}
-    .bar {{ height: 10px; background: var(--surface); border: 1px solid var(--border); border-radius: 999px; overflow: hidden; margin: 12px 0 6px; }}
-    .bar-fill {{ width: 100%; height: 100%; background: linear-gradient(90deg, var(--good) 0%, var(--good) 76.67%, var(--warn) 76.67%, var(--warn) 86.67%, var(--bad) 86.67%, var(--bad) 100%); transition: clip-path .3s; }}
-    .bar-labels {{ position: relative; height: 18px; font-size: 0.76rem; color: var(--muted); }}
-    .bar-labels span {{ position: absolute; top: 0; white-space: nowrap; }}
-    .bar-labels .lbl-0 {{ left: 0; }}
-    .bar-labels .lbl-alert {{ left: 76.67%; transform: translateX(-50%); }}
-    .bar-labels .lbl-evac {{ left: 86.67%; transform: translateX(-50%); }}
-    .bar-labels .lbl-max {{ right: 0; }}
-    .summary {{ margin: 12px 0 0; font-size: 0.96rem; }}
-    .chips {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 10px; }}
-    .chip {{ background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 8px; text-align: center; }}
-    .chip span {{ display: block; font-size: 0.75rem; color: var(--muted); }}
-    .chip strong {{ font-size: 0.98rem; }}
-    h2 {{ margin: 0 0 10px; font-size: 1.05rem; color: var(--accent); }}
-    .station {{
-      padding: 10px 12px; border-radius: 10px; background: var(--surface);
-      border: 1px solid var(--border); border-left: 4px solid var(--border); margin-bottom: 8px;
-    }}
-    .station.good {{ border-left-color: var(--good); }}
-    .station.warn {{ border-left-color: var(--warn); }}
-    .station.bad {{ border-left-color: var(--bad); }}
-    .station-top {{ display: flex; justify-content: space-between; align-items: baseline; gap: 8px; flex-wrap: wrap; }}
-    .station-name {{ font-weight: 700; font-size: 0.96rem; }}
-    .station-val {{ font-family: ui-monospace, SFMono-Regular, monospace; font-weight: 700; font-size: 0.98rem; }}
-    .diff {{ font-weight: 500; color: var(--muted); font-size: 0.85rem; }}
-    .sub {{ font-size: 0.83rem; margin-top: 2px; padding-left: 4px; }}
-    .muted {{ color: var(--muted); }}
-    .wx-grid {{ display: grid; gap: 6px; font-size: 0.93rem; }}
-    .rain-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 6px 10px; margin-top: 8px; font-size: 0.85rem; }}
-    .rain-item {{ display: flex; justify-content: space-between; align-items: baseline; gap: 8px; padding: 4px 8px; border-radius: 6px; background: var(--card); }}
-    .rain-item span {{ color: var(--muted); }}
-    .rain-item strong {{ white-space: nowrap; }}
-    .label {{ color: var(--muted); margin-right: 6px; }}
-    .cta {{
-      display: block; text-align: center; text-decoration: none; font-weight: 700;
-      background: #0369a1; color: #fff; padding: 12px 16px; border-radius: 12px; margin-top: 8px;
-    }}
-    .cta:hover {{ filter: brightness(1.08); }}
-    footer {{ text-align: center; color: var(--muted); font-size: 0.8rem; margin: 16px 0 8px; }}
-    @media (max-width: 480px) {{
-      body {{ padding: 10px; }}
-      .card {{ padding: 12px; }}
-      .chips {{ grid-template-columns: repeat(2, 1fr); }}
-    }}
+    .material-symbols-outlined {{ display: inline-block; width: 1em; height: 1em; line-height: 1 !important; box-sizing: content-box; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle; }}
+    [hidden] {{ display: none !important; }}
   </style>
   <script>
     (function() {{
@@ -1311,101 +1721,358 @@ def build_html_page(
         var saved = localStorage.getItem("theme");
         var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
         if (saved === "dark" || (saved === null && prefersDark)) {{
-          document.documentElement.setAttribute("data-theme", "dark");
+          document.documentElement.classList.add("dark");
         }}
       }} catch (e) {{}}
     }})();
   </script>
 </head>
-<body>
-  <div class="wrap">
-    <header>
-      <h1>🌊 Alerta Río — Villa Paranacito</h1>
-      <p>Actualizado: {escape(now_arg)} (ARG)</p>
-      <div class="header-meta">
-        <span class="dev-badge">👁️ Visitas: <span id="visitCount">...</span></span>
-        <button type="button" id="themeToggle" class="theme-btn" aria-pressed="false">🌙 Modo oscuro</button>
-        <span class="dev-badge">Desarrollado por Fabricio Agustín Sosa Leonetti</span>
+<body class="bg-light-surface dark:bg-dark-surface text-light-on-surface dark:text-dark-on-surface font-body antialiased">
+  <div class="min-h-screen w-full flex flex-col">
+
+    <!-- Sticky Top Command Bar (solo fija en pantallas grandes para no quitar espacio en mobile) -->
+    <header class="sm:sticky sm:top-0 z-30 bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border-b border-light-outline-variant dark:border-dark-outline-variant">
+      <div class="max-w-[1200px] mx-auto px-gutter-md lg:px-gutter-lg py-gutter-sm sm:py-gutter-md flex flex-wrap items-center justify-between gap-gutter-sm sm:gap-gutter-md">
+        <div class="flex items-center gap-gutter-sm sm:gap-gutter-md min-w-0">
+          <div class="w-9 h-9 sm:w-10 sm:h-10 rounded-sm bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary flex items-center justify-center shrink-0">
+            <span class="material-symbols-outlined text-headline-md" aria-hidden="true">waves</span>
+          </div>
+          <div class="flex flex-col min-w-0">
+            <div class="flex items-center gap-gutter-sm">
+              <h1 class="font-headline text-title-md sm:text-headline-md text-light-on-surface dark:text-dark-on-surface truncate">Alerta Río — Villa Paranacito</h1>
+            </div>
+            <span class="font-mono text-[11px] sm:text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">Actualizado: {escape(now_arg)} (ARG)</span>
+            <span class="font-body text-[12px] text-light-on-surface-variant dark:text-dark-on-surface-variant">Desarrollado por Fabricio Agustín Sosa Leonetti</span>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-gutter-xs sm:gap-gutter-sm">
+          <span role="status" class="hidden sm:inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded-full {badge_cls} font-label text-label-sm whitespace-nowrap">
+            <span class="material-symbols-outlined text-label-lg" aria-hidden="true">{badge_icon}</span>
+            <span>{escape(status_text)}</span>
+          </span>
+          <span class="inline-flex items-center justify-center gap-gutter-xs px-gutter-sm sm:px-gutter-md py-gutter-xs sm:py-gutter-sm rounded-sm bg-light-surface-container-lowest dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface font-label text-label-sm tabular-nums whitespace-nowrap">
+            <span class="material-symbols-outlined text-title-md" aria-hidden="true">visibility</span>
+            <span><span id="visitCount">...</span> visitas</span>
+          </span>
+          <a id="waShareBtn" data-wa-base="{escape(wa_text)}" href="{wa_share_url}" target="_blank" rel="noopener" class="inline-flex items-center justify-center gap-gutter-xs px-gutter-sm sm:px-gutter-md py-gutter-xs sm:py-gutter-sm rounded-sm bg-light-surface-container-lowest dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface font-label text-label-sm transition-colors duration-state-change ease-state-change hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container whitespace-nowrap">
+            <span class="material-symbols-outlined text-title-md" aria-hidden="true">share</span>
+            <span>Compartir</span>
+          </a>
+          <button id="themeToggle" type="button" aria-label="Cambiar modo de color" aria-pressed="false" class="inline-flex items-center justify-center gap-gutter-xs px-gutter-sm sm:px-gutter-md py-gutter-xs sm:py-gutter-sm rounded-sm bg-light-surface-container-lowest dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface font-label text-label-sm transition-colors duration-state-change ease-state-change hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container whitespace-nowrap">
+            <span id="themeIcon" class="material-symbols-outlined text-title-md" aria-hidden="true">dark_mode</span>
+            <span id="themeLabel">Modo oscuro</span>
+          </button>
+        </div>
       </div>
     </header>
 
-    <section class="card">
-      <div class="pill {status_class}">{escape(status_text)}</div>
-      <div class="hero-val">{current_val:.2f} m</div>
-      <div><strong>{escape(trend_text)}</strong> • <span class="muted">Dato oficial: {escape(latest_dt_str)}</span></div>
-      <div class="bar"><div class="bar-fill" style="clip-path:inset(0 {100 - pct}% 0 0 round 999px)"></div></div>
-      <div class="bar-labels"><span class="lbl-0">0 m</span><span class="lbl-alert">2,30</span><span class="lbl-evac">2,60</span><span class="lbl-max">3 m</span></div>
-      <div style="margin-top:12px">
-        <strong>🧭 Riesgo de repunte (24–72 hs):</strong> {risk_badge}
-        <div class="sub muted">{escape(risk_detail)}</div>
+    <div class="max-w-[1200px] w-full mx-auto px-gutter-md lg:px-gutter-lg pt-gutter-md empty:hidden">{emergency_banner_html}</div>
+
+    <!-- Main Two-Column Command Bento -->
+    <main class="flex-1 w-full max-w-[1200px] mx-auto px-gutter-md lg:px-gutter-lg py-gutter-md sm:py-gutter-lg grid grid-cols-1 lg:grid-cols-12 gap-gutter-lg sm:gap-gutter-xl items-start">
+
+      <!-- Left Column (7 cols): Hero Gauge + History + Weather & Sensors -->
+      <div class="lg:col-span-7 flex flex-col gap-gutter-lg sm:gap-gutter-xl">
+
+        <!-- Hero Gauge Card -->
+        <section class="bg-light-surface-container-lowest dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded p-gutter-md sm:p-gutter-lg flex flex-col gap-gutter-md">
+          <div class="flex flex-wrap items-center justify-between gap-gutter-sm">
+            <span role="status" class="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded-full {badge_cls} font-label text-label-sm sm:text-label-lg shrink-0 whitespace-nowrap">
+              <span class="material-symbols-outlined text-title-md" aria-hidden="true">{badge_icon}</span>
+              <span>{escape(status_text)}</span>
+            </span>
+            <span class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">INA ID 43 • Prefectura en vivo</span>
+          </div>
+
+          <div class="flex flex-wrap items-start sm:items-end justify-between gap-gutter-sm sm:gap-gutter-md">
+            <div>
+              <span class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Altura actual en Villa Paranacito</span>
+              <h2 class="font-display text-display-lg-mobile lg:text-display-lg text-light-on-surface dark:text-dark-on-surface tabular-nums">{_fmt_comma(current_val)} m</h2>
+            </div>
+            <div class="flex flex-col items-start sm:items-end gap-gutter-xs">
+              <div class="flex items-center gap-gutter-xs {trend_cls} font-label text-label-lg whitespace-nowrap">
+                <span class="material-symbols-outlined text-headline-md" aria-hidden="true">{trend_icon}</span>
+                <span class="tabular-nums">{escape(trend_text)}</span>
+              </div>
+              <span class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">
+                Dato oficial: {escape(latest_dt_str)} • <span class="{freshness_cls} font-semibold whitespace-nowrap">{escape(freshness_txt)}</span>
+              </span>
+            </div>
+          </div>
+
+          <!-- Threshold Progress Bar -->
+          <div class="flex flex-col gap-gutter-xs">
+            <div class="relative h-3 w-full rounded-full bg-light-surface-container dark:bg-dark-surface-container-high overflow-hidden">
+              <div class="h-full rounded-full {bar_fill_cls}" style="width: {pct:.1f}%;"></div>
+              <div class="absolute top-0 bottom-0 w-0.5 bg-warning" style="left: 57.5%;"></div>
+              <div class="absolute top-0 bottom-0 w-0.5 bg-accent" style="left: 65.0%;"></div>
+            </div>
+            <div class="flex items-center justify-between gap-gutter-xs font-mono text-[11px] sm:text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">
+              <span class="whitespace-nowrap">0,00 m</span>
+              <span class="text-warning whitespace-nowrap">2,30 Alerta</span>
+              <span class="text-light-error dark:text-dark-error whitespace-nowrap">2,60 Evac.</span>
+              <span class="whitespace-nowrap">4,00 m</span>
+            </div>
+          </div>
+
+          <!-- 24h / 48h / 72h Period Deltas -->
+          <div class="flex flex-col gap-gutter-xs">
+            <div class="grid grid-cols-3 gap-gutter-sm">{deltas_html}</div>
+            <p class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant text-center">Cuánto cambió el nivel en los últimos días.</p>
+          </div>
+
+          <!-- Surge Risk + Plain Summary -->
+          <div class="bg-light-surface-container-low dark:bg-dark-surface-container rounded-md p-gutter-md flex flex-col gap-gutter-xs">
+            <div class="flex flex-wrap items-center justify-between gap-gutter-sm">
+              <span class="font-title text-title-md text-light-on-surface dark:text-dark-on-surface">Riesgo de repunte (24–72 hs)</span>
+              <span class="inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-full {risk_pill_cls} font-label text-label-sm shrink-0 whitespace-nowrap">
+                <span class="material-symbols-outlined text-label-lg" aria-hidden="true">{risk_icon}</span>
+                <span>{risk_label}</span>
+              </span>
+            </div>
+            <p class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">{escape(risk_detail[:1].upper() + risk_detail[1:]) if risk_detail else ""}.</p>
+            <p class="font-body text-body-md text-light-on-surface dark:text-dark-on-surface max-w-prose text-pretty">{escape(summary)}</p>
+          </div>
+
+          <!-- Historical Evolution Chart (7D / 30D / 90D / 1Y) -->
+          {evolution_svg}
+
+          <!-- Last 4 Readings -->
+          <div class="grid grid-cols-2 sm:grid-cols-4 gap-gutter-sm">{history_html}</div>
+        </section>
+
+        <!-- Weather & Local Sensors -->
+        <section class="bg-light-surface-container-lowest dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-lg p-gutter-lg flex flex-col gap-gutter-md">
+          <div class="flex flex-wrap items-center justify-between gap-gutter-sm">
+            <div class="flex items-center gap-gutter-sm">
+              <span class="material-symbols-outlined text-headline-md text-light-primary dark:text-dark-primary" aria-hidden="true">air</span>
+              <h2 class="font-headline text-headline-md text-light-on-surface dark:text-dark-on-surface">Clima, Sudestada y Sensores Locales</h2>
+            </div>
+            <span class="inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-full {se_badge_cls} font-label text-label-sm shrink-0">
+              <span>{escape(se_badge_txt)}</span>
+            </span>
+          </div>
+
+          {se_note_html}
+
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-gutter-sm">
+            <div class="bg-light-surface-container-low dark:bg-dark-surface-container rounded-md p-gutter-md flex flex-col gap-gutter-xs">
+              <span class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Open-Meteo Ahora</span>
+              <span class="font-mono text-mono-md text-light-on-surface dark:text-dark-on-surface tabular-nums">{wx_now_main}</span>
+              <span class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">{escape(wx_now_sub)}</span>
+            </div>
+            <div class="bg-light-surface-container-low dark:bg-dark-surface-container rounded-md p-gutter-md flex flex-col gap-gutter-xs">
+              <span class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Lluvia 24 hs / 72 hs</span>
+              <span class="font-mono text-mono-md text-light-on-surface dark:text-dark-on-surface tabular-nums">{wx_rain_main}</span>
+              <span class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">{escape(wx_rain_sub)}</span>
+            </div>
+            <div class="bg-light-surface-container-low dark:bg-dark-surface-container rounded-md p-gutter-md flex flex-col gap-gutter-xs">
+              <span class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">INTA SIGA (Cerro)</span>
+              <span class="font-mono text-mono-md text-light-on-surface dark:text-dark-on-surface tabular-nums">{escape(siga_main)}</span>
+              <span class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">{escape(siga_sub)}</span>
+            </div>
+          </div>
+
+          {hid_block}
+        </section>
+
       </div>
-      <p class="summary">{escape(summary)}</p>
-      <div class="chips">{history_html}</div>
-    </section>
 
-    <section class="card">
-      <h2>🌬️ Clima y Sudestada (Villa Paranacito)</h2>
-      {weather_html}
-    </section>
+      <!-- Right Column (5 cols): Basin Map + Tabbed Station Inspector + Telegram CTA -->
+      <div class="lg:col-span-5 flex flex-col gap-gutter-xl">
 
-    <section class="card">
-      <h2>🌲 Río Iguazú (cuenca alta)</h2>
-      {"".join(grouped_cards["iguazu"])}
-    </section>
+        <!-- Basin Map Card -->
+        <section class="bg-light-surface-container-lowest dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded p-gutter-lg flex flex-col gap-gutter-md">
+          <div class="flex flex-wrap items-center justify-between gap-gutter-sm">
+            <div class="flex items-center gap-gutter-sm">
+              <span class="material-symbols-outlined text-headline-md text-light-primary dark:text-dark-primary" aria-hidden="true">map</span>
+              <h2 class="font-headline text-headline-md text-light-on-surface dark:text-dark-on-surface">Mapa de la cuenca</h2>
+            </div>
+            <div class="flex items-center gap-gutter-xs">
+              <button id="mapZoomDelta" type="button" class="px-gutter-sm py-gutter-xs rounded-sm bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary font-label text-label-sm transition-colors duration-state-change ease-state-change hover:bg-light-primary-container">Delta</button>
+              <button id="mapZoomBasin" type="button" class="px-gutter-sm py-gutter-xs rounded-sm bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface font-label text-label-sm transition-colors duration-state-change ease-state-change hover:bg-light-surface-container-low">Cuenca</button>
+            </div>
+          </div>
+          <div id="basinMap" class="w-full h-64 rounded-sm overflow-hidden border border-light-outline-variant dark:border-dark-outline-variant z-0"></div>
+          <p class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Tocá cualquier estación para ver su altura, tendencia y hora oficial.</p>
+        </section>
 
-    <section class="card">
-      <h2>🛰️ Río Paraná (bajada desde el norte)</h2>
-      {"".join(grouped_cards["parana"])}
-    </section>
+        <!-- Basin Stations Tabbed Inspector -->
+        <section class="bg-light-surface-container-lowest dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded p-gutter-lg flex flex-col gap-gutter-md">
+          <div class="flex flex-col gap-gutter-xs">
+            <div class="flex items-center gap-gutter-sm">
+              <span class="material-symbols-outlined text-headline-md text-light-primary dark:text-dark-primary" aria-hidden="true">water</span>
+              <h2 class="font-headline text-headline-md text-light-on-surface dark:text-dark-on-surface">Estaciones de la cuenca</h2>
+            </div>
+            <div class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant flex flex-col gap-0.5">
+              <span>Color de tarjeta:</span>
+              <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <span class="whitespace-nowrap">🟢 Normal</span>
+                <span class="whitespace-nowrap">🟡 Alerta</span>
+                <span class="whitespace-nowrap">🔴 Evacuación</span>
+              </div>
+            </div>
+          </div>
 
-    <section class="card">
-      <h2>🏞️ Río Uruguay y Represa Salto Grande</h2>
-      {"".join(grouped_cards["uruguay"])}
-    </section>
+          <div class="flex flex-col gap-gutter-md">
+            <div role="tablist" aria-label="Cuencas monitoreadas" class="flex flex-wrap items-center gap-gutter-xs bg-light-surface-container-low dark:bg-dark-surface-container p-gutter-xs rounded-sm border border-light-outline-variant dark:border-dark-outline-variant">
+              <button role="tab" id="tab-todos" data-basin-btn="todos" aria-selected="true" aria-controls="panel-todos" tabindex="0" class="px-gutter-sm py-gutter-xs rounded-sm bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary font-label text-label-sm transition-colors duration-state-change ease-state-change">Todos</button>
+              <button role="tab" id="tab-plata" data-basin-btn="plata" aria-selected="false" aria-controls="panel-plata" tabindex="-1" class="px-gutter-sm py-gutter-xs rounded-sm bg-light-surface-container-lowest/80 dark:bg-dark-surface-container-high text-light-on-surface dark:text-white/90 border border-light-outline-variant/60 dark:border-dark-outline font-label text-label-sm transition-colors duration-state-change ease-state-change">Río de la Plata</button>
+              <button role="tab" id="tab-parana" data-basin-btn="parana" aria-selected="false" aria-controls="panel-parana" tabindex="-1" class="px-gutter-sm py-gutter-xs rounded-sm bg-light-surface-container-lowest/80 dark:bg-dark-surface-container-high text-light-on-surface dark:text-white/90 border border-light-outline-variant/60 dark:border-dark-outline font-label text-label-sm transition-colors duration-state-change ease-state-change">Paraná</button>
+              <button role="tab" id="tab-uruguay" data-basin-btn="uruguay" aria-selected="false" aria-controls="panel-uruguay" tabindex="-1" class="px-gutter-sm py-gutter-xs rounded-sm bg-light-surface-container-lowest/80 dark:bg-dark-surface-container-high text-light-on-surface dark:text-white/90 border border-light-outline-variant/60 dark:border-dark-outline font-label text-label-sm transition-colors duration-state-change ease-state-change">Uruguay</button>
+              <button role="tab" id="tab-otros" data-basin-btn="otros" aria-selected="false" aria-controls="panel-otros" tabindex="-1" class="px-gutter-sm py-gutter-xs rounded-sm bg-light-surface-container-lowest/80 dark:bg-dark-surface-container-high text-light-on-surface dark:text-white/90 border border-light-outline-variant/60 dark:border-dark-outline font-label text-label-sm transition-colors duration-state-change ease-state-change">Iguazú / Afluente</button>
+            </div>
 
-    <section class="card">
-      <h2>🌿 Afluente cercano (Río Gualeguay)</h2>
-      {"".join(grouped_cards["tributary"])}
-    </section>
+            <div role="tabpanel" id="panel-todos" data-basin-panel="todos" aria-labelledby="tab-todos" tabindex="0" class="flex flex-col gap-gutter-md">
+              <div class="flex flex-col gap-gutter-sm">
+                <h3 class="px-gutter-md py-gutter-xs rounded-sm bg-light-surface-container dark:bg-dark-surface-container-high border border-light-outline-variant dark:border-dark-outline font-title text-label-lg text-light-primary dark:text-white text-center">🌊 Desembocadura / Río de la Plata</h3>
+                {"".join(grouped_cards["plata"])}
+              </div>
+              <div class="flex flex-col gap-gutter-sm">
+                <h3 class="px-gutter-md py-gutter-xs rounded-sm bg-light-surface-container dark:bg-dark-surface-container-high border border-light-outline-variant dark:border-dark-outline font-title text-label-lg text-light-primary dark:text-white text-center">🛰️ Río Paraná</h3>
+                {"".join(grouped_cards["parana"])}
+              </div>
+              <div class="flex flex-col gap-gutter-sm">
+                <h3 class="px-gutter-md py-gutter-xs rounded-sm bg-light-surface-container dark:bg-dark-surface-container-high border border-light-outline-variant dark:border-dark-outline font-title text-label-lg text-light-primary dark:text-white text-center">🏞️ Río Uruguay y Salto Grande</h3>
+                {"".join(grouped_cards["uruguay"])}
+              </div>
+              <div class="flex flex-col gap-gutter-sm">
+                <h3 class="px-gutter-md py-gutter-xs rounded-sm bg-light-surface-container dark:bg-dark-surface-container-high border border-light-outline-variant dark:border-dark-outline font-title text-label-lg text-light-primary dark:text-white text-center">🌿 Afluente cercano (Río Gualeguay)</h3>
+                {"".join(grouped_cards["tributary"])}
+              </div>
+              <div class="flex flex-col gap-gutter-sm">
+                <h3 class="px-gutter-md py-gutter-xs rounded-sm bg-light-surface-container dark:bg-dark-surface-container-high border border-light-outline-variant dark:border-dark-outline font-title text-label-lg text-light-primary dark:text-white text-center">🌲 Río Iguazú (cuenca alta)</h3>
+                {"".join(grouped_cards["iguazu"])}
+              </div>
+            </div>
+            <div role="tabpanel" id="panel-plata" data-basin-panel="plata" aria-labelledby="tab-plata" tabindex="0" hidden class="flex flex-col gap-gutter-sm">{"".join(grouped_cards["plata"])}</div>
+            <div role="tabpanel" id="panel-parana" data-basin-panel="parana" aria-labelledby="tab-parana" tabindex="0" hidden class="flex flex-col gap-gutter-sm">{"".join(grouped_cards["parana"])}</div>
+            <div role="tabpanel" id="panel-uruguay" data-basin-panel="uruguay" aria-labelledby="tab-uruguay" tabindex="0" hidden class="flex flex-col gap-gutter-sm">{"".join(grouped_cards["uruguay"])}</div>
+            <div role="tabpanel" id="panel-otros" data-basin-panel="otros" aria-labelledby="tab-otros" tabindex="0" hidden class="flex flex-col gap-gutter-sm">{"".join(grouped_cards["tributary"]) + "".join(grouped_cards["iguazu"])}</div>
+          </div>
+        </section>
 
-    <section class="card">
-      <h2>🌊 Desembocadura / Río de la Plata (en vivo)</h2>
-      {"".join(grouped_cards["plata"])}
-    </section>
+        <!-- WhatsApp Share Card -->
+        <article class="bg-light-surface-container-lowest dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded p-gutter-lg flex flex-col gap-gutter-md">
+          <header class="flex flex-col gap-gutter-xs">
+            <h2 class="font-headline text-title-md text-light-on-surface dark:text-dark-on-surface">¿Te sirve esta información? Compartila</h2>
+            <p class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant text-pretty">
+              Ayudá a otros vecinos e isleños enviando el enlace de esta web por WhatsApp.
+            </p>
+          </header>
+          <footer>
+            <a id="waShareBtnBottom" data-wa-base="{escape(wa_text)}" href="{wa_share_url}" target="_blank" rel="noopener" class="w-full inline-flex items-center justify-center gap-gutter-sm px-gutter-md py-gutter-sm rounded-sm bg-success-container text-on-success-container font-label text-label-lg transition-opacity duration-state-change ease-state-change hover:opacity-90">
+              <span class="material-symbols-outlined text-title-md" aria-hidden="true">share</span>
+              <span>Compartir web por WhatsApp</span>
+            </a>
+          </footer>
+        </article>
 
-    <section class="card" style="text-align:center">
-      <div><strong>¿Querés recibir las alertas automáticas en tu celular?</strong></div>
-      <div class="muted" style="font-size:0.88rem;margin:4px 0 8px">Canal gratuito y de solo lectura en Telegram (reportes cada 30 min de 08:00 a 00:00 hs + avisos urgentes).</div>
-      <a class="cta" href="{TELEGRAM_CHANNEL_URL}" target="_blank" rel="noopener">📲 Unirse al canal @Alertas_Villa_Paranacito</a>
-    </section>
+        <!-- Telegram CTA Card -->
+        <article class="bg-light-primary-container dark:bg-dark-primary-container text-light-on-primary-container dark:text-dark-on-primary-container rounded p-gutter-lg flex flex-col gap-gutter-md">
+          <header class="flex flex-col gap-gutter-xs">
+            <h2 class="font-headline text-title-md text-light-on-primary-container dark:text-dark-on-primary-container">Alertas automáticas en tu celular</h2>
+            <p class="font-body text-body-sm text-light-on-primary-container dark:text-dark-on-primary-container opacity-90 text-pretty">
+              Canal gratuito en Telegram con reportes cada 30 min (08:00 a 00:00 hs) y avisos urgentes.
+            </p>
+          </header>
+          <footer>
+            <a href="{TELEGRAM_CHANNEL_URL}" target="_blank" rel="noopener" class="w-full inline-flex items-center justify-center gap-gutter-sm px-gutter-md py-gutter-sm rounded-sm bg-light-surface-container-lowest dark:bg-dark-surface text-light-primary dark:text-dark-primary font-label text-label-lg transition-opacity duration-state-change ease-state-change hover:opacity-90">
+              <span class="material-symbols-outlined text-title-md" aria-hidden="true">send</span>
+              <span>Unirse a @Alertas_Villa_Paranacito</span>
+            </a>
+          </footer>
+        </article>
 
-    <footer>
-      Fuentes oficiales: Prefectura Naval Argentina (en vivo) • Instituto Nacional del Agua (INA) • INTA SIGA (Estación Cerro) • Hidráulica de Entre Ríos • AFE / DNOyL (tiempos de onda) • Open-Meteo.<br>
-      Colores: 🔴 Alerta o Evacuación • 🟡 Precaución (subiendo) • 🟢 Normal.<br><br>
-      <strong>© 2026 Fabricio Agustín Sosa Leonetti. Todos los derechos reservados.</strong><br>
-      <span>Uso exclusivamente informativo. Ante emergencias hídricas, seguir siempre las indicaciones oficiales de Prefectura Naval Argentina y Defensa Civil. Prohibida la copia, reproducción o redistribución no autorizada de este sitio o su diseño. Consultas o sugerencias: escribir por privado.</span>
+      </div>
+
+    </main>
+
+    <!-- Footer -->
+    <footer class="border-t border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest">
+      <div class="max-w-[1200px] mx-auto px-gutter-md lg:px-gutter-lg py-gutter-lg flex flex-col items-center text-center gap-gutter-xs font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
+        <p>Fuentes oficiales: Prefectura Naval Argentina (en vivo) • Instituto Nacional del Agua (INA) • INTA SIGA (Estación Cerro) • Hidráulica de Entre Ríos • AFE / DNOyL (tiempos de onda) • Open-Meteo.</p>
+        <p class="mt-gutter-xs font-semibold text-light-on-surface dark:text-dark-on-surface">Desarrollado por Fabricio Agustín Sosa Leonetti • © 2026 Todos los derechos reservados.</p>
+        <p class="max-w-3xl">Uso exclusivamente informativo. Ante emergencias hídricas, seguir siempre las indicaciones oficiales de Prefectura Naval Argentina y Defensa Civil. Prohibida la copia, reproducción o redistribución no autorizada de este sitio o su diseño. Consultas o sugerencias: escribir por privado.</p>
+      </div>
     </footer>
+
   </div>
+
   <script>
     (function() {{
+      var root = document.documentElement;
       var btn = document.getElementById("themeToggle");
+      var icon = document.getElementById("themeIcon");
+      var label = document.getElementById("themeLabel");
       function sync() {{
-        var dark = document.documentElement.getAttribute("data-theme") === "dark";
-        btn.textContent = dark ? "☀️ Modo claro" : "🌙 Modo oscuro";
-        btn.setAttribute("aria-pressed", String(dark));
+        var dark = root.classList.contains("dark");
+        if (icon) icon.textContent = dark ? "light_mode" : "dark_mode";
+        if (label) label.textContent = dark ? "Modo claro" : "Modo oscuro";
+        if (btn) btn.setAttribute("aria-pressed", String(dark));
       }}
-      btn.addEventListener("click", function() {{
-        var dark = document.documentElement.getAttribute("data-theme") === "dark";
-        if (dark) {{
-          document.documentElement.removeAttribute("data-theme");
-          try {{ localStorage.setItem("theme", "light"); }} catch (e) {{}}
-        }} else {{
-          document.documentElement.setAttribute("data-theme", "dark");
-          try {{ localStorage.setItem("theme", "dark"); }} catch (e) {{}}
-        }}
-        sync();
-      }});
+      if (btn) {{
+        btn.addEventListener("click", function() {{
+          var dark = root.classList.contains("dark");
+          if (dark) {{
+            root.classList.remove("dark");
+            try {{ localStorage.setItem("theme", "light"); }} catch (e) {{}}
+          }} else {{
+            root.classList.add("dark");
+            try {{ localStorage.setItem("theme", "dark"); }} catch (e) {{}}
+          }}
+          sync();
+        }});
+      }}
       sync();
+
+      ["waShareBtn", "waShareBtnBottom"].forEach(function(id) {{
+        var waBtn = document.getElementById(id);
+        if (waBtn) {{
+          var baseMsg = waBtn.getAttribute("data-wa-base") || "";
+          waBtn.setAttribute("href", "https://wa.me/?text=" + encodeURIComponent(baseMsg + " " + window.location.href));
+        }}
+      }});
+
+      var histBtns = document.querySelectorAll("[data-hist-btn]");
+      var histPanels = document.querySelectorAll("[data-hist-panel]");
+      var activeHist = ["bg-light-primary", "text-light-on-primary", "dark:bg-dark-primary", "dark:text-dark-on-primary"];
+      var idleHist = ["bg-light-surface-container-lowest", "dark:bg-dark-surface-container-low", "text-light-on-surface-variant", "dark:text-dark-on-surface-variant", "border", "border-light-outline-variant", "dark:border-dark-outline-variant"];
+      histBtns.forEach(function(b) {{
+        b.addEventListener("click", function() {{
+          var target = b.getAttribute("data-hist-btn");
+          histBtns.forEach(function(other) {{
+            var isTarget = other.getAttribute("data-hist-btn") === target;
+            other.setAttribute("aria-pressed", String(isTarget));
+            activeHist.forEach(function(c) {{ other.classList.toggle(c, isTarget); }});
+            idleHist.forEach(function(c) {{ other.classList.toggle(c, !isTarget); }});
+          }});
+          histPanels.forEach(function(p) {{
+            p.hidden = p.getAttribute("data-hist-panel") !== target;
+          }});
+        }});
+      }});
+
+      var basinBtns = document.querySelectorAll("[data-basin-btn]");
+      var basinPanels = document.querySelectorAll("[data-basin-panel]");
+      var activeBasin = ["bg-light-primary", "dark:bg-dark-primary", "text-light-on-primary", "dark:text-dark-on-primary"];
+      var idleBasin = ["bg-light-surface-container-lowest/80", "dark:bg-dark-surface-container-high", "text-light-on-surface", "dark:text-white/90", "border", "border-light-outline-variant/60", "dark:border-dark-outline"];
+      basinBtns.forEach(function(b) {{
+        b.addEventListener("click", function() {{
+          var target = b.getAttribute("data-basin-btn");
+          basinBtns.forEach(function(other) {{
+            var isTarget = other.getAttribute("data-basin-btn") === target;
+            other.setAttribute("aria-selected", String(isTarget));
+            other.setAttribute("tabindex", isTarget ? "0" : "-1");
+            activeBasin.forEach(function(c) {{ other.classList.toggle(c, isTarget); }});
+            idleBasin.forEach(function(c) {{ other.classList.toggle(c, !isTarget); }});
+          }});
+          basinPanels.forEach(function(p) {{
+            p.hidden = p.getAttribute("data-basin-panel") !== target;
+          }});
+        }});
+      }});
 
       var ctrl = window.AbortController ? new AbortController() : null;
       var tid = ctrl ? setTimeout(function() {{ ctrl.abort(); }}, 4000) : null;
@@ -1423,6 +2090,46 @@ def build_html_page(
         .finally(function() {{
           if (tid) clearTimeout(tid);
         }});
+
+      var mapEl = document.getElementById("basinMap");
+      if (mapEl && window.L) {{
+        var markers = {map_markers_json};
+        var map = L.map("basinMap", {{ scrollWheelZoom: true }}).setView([-33.75, -58.75], 8);
+        L.tileLayer("{tile_url}", {{
+          attribution: "{tile_attr}",
+          maxZoom: 18
+        }}).addTo(map);
+
+        var allPts = [];
+        markers.forEach(function(m) {{
+          allPts.push([m.lat, m.lon]);
+          var cm = L.circleMarker([m.lat, m.lon], {{
+            radius: m.main ? 10 : 7,
+            color: "#ffffff",
+            weight: m.main ? 2.5 : 2,
+            fillColor: m.color,
+            fillOpacity: 0.92
+          }}).addTo(map);
+          var html = "<strong>" + m.name + "</strong><br>"
+            + "Altura: <b>" + m.val + "</b>" + (m.trend ? " (" + m.trend + ")" : "") + "<br>"
+            + (m.status ? m.status + "<br>" : "")
+            + (m.dt ? "<small>" + m.dt + "</small>" : "");
+          cm.bindPopup(html);
+        }});
+
+        var deltaBtn = document.getElementById("mapZoomDelta");
+        var basinBtn = document.getElementById("mapZoomBasin");
+        if (deltaBtn) {{
+          deltaBtn.addEventListener("click", function() {{
+            map.setView([-33.75, -58.75], 8);
+          }});
+        }}
+        if (basinBtn && allPts.length) {{
+          basinBtn.addEventListener("click", function() {{
+            map.fitBounds(allPts, {{ padding: [24, 24] }});
+          }});
+        }}
+      }}
     }})();
   </script>
 </body>
@@ -1445,7 +2152,15 @@ def main() -> int:
     hid = fetch_hidraulica_rain()
 
     if OUTPUT_HTML_PATH:
-        write_html_output(OUTPUT_HTML_PATH, build_html_page(main_obs, all_obs, wx, siga=siga, hid=hid))
+        history_obs: list[dict] = []
+        try:
+            history_obs = merge_observations(fetch_observations(PNA_PORT_TO_SERIES_ID["PARANACITO"], days=30), main_obs)
+        except Exception as exc:
+            print(f"Aviso: no se pudo leer histórico anual ({exc}); se usan los últimos 7 días.", file=sys.stderr)
+        write_html_output(
+            OUTPUT_HTML_PATH,
+            build_html_page(main_obs, all_obs, wx, siga=siga, hid=hid, history_obs=history_obs),
+        )
 
     state = load_alert_state()
     force = (
