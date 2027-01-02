@@ -2370,8 +2370,11 @@ def main() -> int:
     message = build_message(main_obs, all_obs, wx, siga=siga, hid=hid, reason=reason)
 
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-    chat_ids = parse_chat_ids(os.environ.get("TELEGRAM_CHAT_ID", ""))
     admin_chat_ids = parse_chat_ids(os.environ.get("ADMIN_TELEGRAM_CHAT_ID", ""))
+    admin_set = set(admin_chat_ids)
+    chat_ids = [
+        cid for cid in parse_chat_ids(os.environ.get("TELEGRAM_CHAT_ID", "")) if cid not in admin_set
+    ]
     admin_keys, admin_msgs = collect_admin_health_alerts(main_obs, pna_ok, state)
     admin_alert_text = (
         "🛠️ <b>Alerta técnica — Monitor Villa Paranacito</b>\n\n" + "\n".join(admin_msgs)
