@@ -2,6 +2,7 @@ import http.client
 import json
 import os
 import re
+import ssl
 import sys
 import urllib.error
 import urllib.parse
@@ -14,9 +15,10 @@ from pathlib import Path
 
 ARG_TZ = timezone(timedelta(hours=-3))
 INA_SERIES_BASE_URL = "https://alerta.ina.gob.ar/a5/obs/puntual/series"
+PNA_DIRECT_URL = "https://contenidosweb.prefecturanaval.gob.ar/alturas/"
 PNA_ALTURAS_URL = os.environ.get(
     "PNA_ALTURAS_URL",
-    "https://contenidosweb.prefecturanaval.gob.ar/alturas/",
+    PNA_DIRECT_URL,
 ).strip()
 SIGA_INTA_URL = "https://siga.inta.gob.ar/iFFDPi6xS1YPoheV.php?param_type=datohorario&param_value=694"
 SIGA_URLSERVER_JS = "https://siga.inta.gob.ar/js/urlserver.js"
@@ -43,6 +45,14 @@ NEW_YEAR_2027_TELEGRAM_MSG = (
 NEW_YEAR_2027_WEB_MSG = (
     "🥂 ¡Feliz 2027, isleños, vecinos y amigos! Que el año que empieza sea mucho mejor para todos. "
     "Acompañémonos en estos momentos complicados: entre todos podemos pasar esta situación más tranquilos. ¡Un abrazo grande!"
+)
+PNA_CERT_NOTICE_KEY = "pna_cert_fix_20270102_sent"
+PNA_CERT_NOTICE_START = datetime(2027, 1, 2, 0, 0, 0, tzinfo=ARG_TZ)
+PNA_CERT_NOTICE_END = datetime(2027, 1, 2, 12, 0, 0, tzinfo=ARG_TZ)
+PNA_CERT_NOTICE_MSG = (
+    "ℹ️ <b>Aviso sobre las últimas lecturas</b>\n\n"
+    "Se venció un certificado de seguridad en el sitio de Prefectura Naval Argentina y por eso en las últimas horas el monitor mostró alturas desactualizadas.\n\n"
+    "Ya quedó corregido y volvemos a informar los datos en vivo con normalidad. ¡Sepan disculpar las molestias!"
 )
 
 # Mapeo de puertos en la tabla en vivo de Prefectura Naval Argentina -> series_id del INA
@@ -198,16 +208,22 @@ def parse_pna_datetime(raw: str) -> str | None:
 
 def fetch_prefectura_live() -> dict[int, list[dict]]:
     """Descarga la tabla en vivo de Prefectura Naval Argentina (actualizada cada 3-6 hs)."""
-    req = urllib.request.Request(
-        PNA_ALTURAS_URL,
-        headers={"User-Agent": "ParanacitoAlertBot/2.2"},
-    )
+    headers = {"User-Agent": "ParanacitoAlertBot/2.2"}
+    html = ""
     try:
+        req = urllib.request.Request(PNA_ALTURAS_URL, headers=headers)
         with urllib.request.urlopen(req, timeout=15) as resp:
             html = resp.read().decode("utf-8", errors="replace")
     except (urllib.error.URLError, TimeoutError, http.client.HTTPException) as exc:
-        print(f"Aviso: no se pudo leer Prefectura en vivo: {exc}", file=sys.stderr)
-        return {}
+        print(f"Aviso: fallo URL primaria de Prefectura ({exc}); reintentando directo...", file=sys.stderr)
+        try:
+            ctx = ssl._create_unverified_context()
+            req = urllib.request.Request(PNA_DIRECT_URL, headers=headers)
+            with urllib.request.urlopen(req, timeout=15, context=ctx) as resp:
+                html = resp.read().decode("utf-8", errors="replace")
+        except (urllib.error.URLError, TimeoutError, http.client.HTTPException, ssl.SSLError) as fallback_exc:
+            print(f"Aviso: no se pudo leer Prefectura en vivo: {fallback_exc}", file=sys.stderr)
+            return {}
 
     parsed: dict[int, list[dict]] = {}
     for row_match in re.finditer(r"(?is)<tr\b[^>]*>(?:(?!</tr).)*?</tr>", html):
@@ -769,6 +785,7 @@ def save_alert_state(
     main_val: float | None = None,
     slot: str | None = None,
     new_year_sent: bool = False,
+    sent_flag_key: str | None = None,
 ) -> dict:
     """Actualiza el archivo de estado con el último envío programado y/o urgente."""
     updated = dict(state)
@@ -780,6 +797,8 @@ def save_alert_state(
         updated["last_sent_slot"] = slot
     if new_year_sent:
         updated[NEW_YEAR_2027_STATE_KEY] = True
+    if sent_flag_key:
+        updated[sent_flag_key] = True
     try:
         STATE_FILE.write_text(json.dumps(updated, indent=2), encoding="utf-8")
     except OSError as exc:
@@ -787,12 +806,25 @@ def save_alert_state(
     return updated
 
 
-def should_send_new_year_greeting(state: dict, now_arg: datetime | None = None) -> bool:
-    """Devuelve True si corresponde enviar el saludo único de Año Nuevo 2027."""
-    if state.get(NEW_YEAR_2027_STATE_KEY):
+def should_send_window_notice(
+    state: dict,
+    state_key: str,
+    start: datetime,
+    end: datetime,
+    now_arg: datetime | None = None,
+) -> bool:
+    """Devuelve True si corresponde enviar un aviso único dentro de una ventana horaria."""
+    if state.get(state_key):
         return False
     current = now_arg or datetime.now(ARG_TZ)
-    return NEW_YEAR_2027_START <= current < NEW_YEAR_2027_END
+    return start <= current < end
+
+
+def should_send_new_year_greeting(state: dict, now_arg: datetime | None = None) -> bool:
+    """Devuelve True si corresponde enviar el saludo único de Año Nuevo 2027."""
+    return should_send_window_notice(
+        state, NEW_YEAR_2027_STATE_KEY, NEW_YEAR_2027_START, NEW_YEAR_2027_END, now_arg=now_arg
+    )
 
 
 def is_in_urgent_cooldown(reason: str, main_val: float, state: dict) -> bool:
@@ -2241,6 +2273,9 @@ def main() -> int:
         or os.environ.get("FORCE_SEND", "").lower() == "true"
     )
     send_new_year = should_send_new_year_greeting(state)
+    send_pna_notice = should_send_window_notice(
+        state, PNA_CERT_NOTICE_KEY, PNA_CERT_NOTICE_START, PNA_CERT_NOTICE_END
+    )
     send_now, reason, is_urgent, sent_slot = should_send_now(main_obs, all_obs, wx, force=force, state=state)
     message = build_message(main_obs, all_obs, wx, siga=siga, hid=hid, reason=reason)
 
@@ -2251,24 +2286,32 @@ def main() -> int:
         if send_new_year:
             print("--- MODO PRUEBA (Saludo Año Nuevo 2027) ---")
             print(NEW_YEAR_2027_TELEGRAM_MSG)
+        if send_pna_notice:
+            print("--- MODO PRUEBA (Aviso certificado PNA) ---")
+            print(PNA_CERT_NOTICE_MSG)
         print(f"--- MODO PRUEBA ({reason}) ---")
         print(message)
         if not token or not chat_ids:
             print("\nFaltan TELEGRAM_BOT_TOKEN o TELEGRAM_CHAT_ID para enviar.", file=sys.stderr)
         return 0
 
-    if send_new_year:
-        ny_errors = []
+    for should_send, flag_key, notice_msg, label in (
+        (send_new_year, NEW_YEAR_2027_STATE_KEY, NEW_YEAR_2027_TELEGRAM_MSG, "saludo de Año Nuevo 2027"),
+        (send_pna_notice, PNA_CERT_NOTICE_KEY, PNA_CERT_NOTICE_MSG, "aviso de certificado PNA"),
+    ):
+        if not should_send:
+            continue
+        notice_errors = []
         for cid in chat_ids:
             try:
-                send_telegram_message(token, cid, NEW_YEAR_2027_TELEGRAM_MSG, silent=False)
-                print(f"Saludo de Año Nuevo 2027 enviado a Telegram (chat {cid}).")
+                send_telegram_message(token, cid, notice_msg, silent=False)
+                print(f"Aviso ({label}) enviado a Telegram (chat {cid}).")
             except (urllib.error.URLError, TimeoutError, http.client.HTTPException, json.JSONDecodeError, RuntimeError) as exc:
-                ny_errors.append(f"chat {cid}: {exc}")
-        if ny_errors:
-            print("Errores al enviar saludo de Año Nuevo: " + "; ".join(ny_errors), file=sys.stderr)
+                notice_errors.append(f"chat {cid}: {exc}")
+        if notice_errors:
+            print(f"Errores al enviar {label}: " + "; ".join(notice_errors), file=sys.stderr)
         else:
-            state = save_alert_state(state, new_year_sent=True)
+            state = save_alert_state(state, sent_flag_key=flag_key)
 
     if not send_now:
         print(f"Sin envío de reporte en este horario ({reason}).")
