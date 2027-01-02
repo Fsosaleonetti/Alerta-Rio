@@ -2,6 +2,7 @@ import http.client
 import json
 import os
 import re
+import socket
 import ssl
 import sys
 import urllib.error
@@ -32,6 +33,16 @@ CARTO_API_KEY = os.environ.get("CARTO_API_KEY", "").strip()
 TELEGRAM_CHANNEL_URL = "https://t.me/Alertas_Villa_Paranacito"
 WEB_APP_URL = os.environ.get("WEB_APP_URL", "https://fsosaleonetti.github.io/Alerta-Rio/").strip()
 URGENT_COOLDOWN_HOURS = 6
+SSL_WARN_DAYS = 14
+ADMIN_ALERT_COOLDOWN_HOURS = 24
+DATA_STALE_HOURS = 12
+MONITORED_SSL_HOSTS = (
+    "contenidosweb.prefecturanaval.gob.ar",
+    "alerta.ina.gob.ar",
+    "siga.inta.gob.ar",
+    "www.hidraulica.gob.ar",
+    "alerta-rio-sooty.vercel.app",
+)
 NEW_YEAR_2027_STATE_KEY = "new_year_2027_sent"
 NEW_YEAR_2027_START = datetime(2026, 12, 31, 23, 45, 0, tzinfo=ARG_TZ)
 NEW_YEAR_2027_END = datetime(2027, 1, 2, 0, 0, 0, tzinfo=ARG_TZ)
@@ -277,7 +288,7 @@ def merge_observations(ina_obs: list[dict], pna_obs: list[dict]) -> list[dict]:
     return merged
 
 
-def fetch_all_stations() -> tuple[list[dict], dict[int, list[dict]]]:
+def fetch_all_stations() -> tuple[list[dict], dict[int, list[dict]], bool]:
     """Descarga en paralelo INA + Prefectura en vivo y fusiona los datos más recientes."""
     all_ids = [MAIN_STATION_ID, *[s.series_id for s in UPSTREAM_STATIONS]]
     results: dict[int, list[dict]] = {}
@@ -304,7 +315,7 @@ def fetch_all_stations() -> tuple[list[dict], dict[int, list[dict]]]:
     for sid in all_ids:
         results[sid] = merge_observations(results.get(sid, []), pna_live.get(sid, []))
 
-    return results.get(MAIN_STATION_ID, []), results
+    return results.get(MAIN_STATION_ID, []), results, bool(pna_live)
 
 
 def resolve_siga_inta_url() -> str | None:
@@ -786,6 +797,7 @@ def save_alert_state(
     slot: str | None = None,
     new_year_sent: bool = False,
     sent_flag_key: str | None = None,
+    admin_alert_keys: list[str] | None = None,
 ) -> dict:
     """Actualiza el archivo de estado con el último envío programado y/o urgente."""
     updated = dict(state)
@@ -799,6 +811,12 @@ def save_alert_state(
         updated[NEW_YEAR_2027_STATE_KEY] = True
     if sent_flag_key:
         updated[sent_flag_key] = True
+    if admin_alert_keys:
+        admin_map = dict(updated.get("admin_alerts") or {})
+        now_iso = datetime.now(timezone.utc).isoformat()
+        for key in admin_alert_keys:
+            admin_map[key] = now_iso
+        updated["admin_alerts"] = admin_map
     try:
         STATE_FILE.write_text(json.dumps(updated, indent=2), encoding="utf-8")
     except OSError as exc:
@@ -2249,8 +2267,80 @@ def write_html_output(path_str: str, html_content: str) -> None:
     print(f"Página web actualizada en {out_path}.")
 
 
+def _check_single_ssl_host(host: str) -> tuple[str, str] | None:
+    """Verifica el certificado TLS de un host; devuelve (key, detalle) si venció o está por vencer."""
+    ctx = ssl.create_default_context()
+    try:
+        with socket.create_connection((host, 443), timeout=5) as sock:
+            with ctx.wrap_socket(sock, server_hostname=host) as ssock:
+                cert = ssock.getpeercert()
+    except ssl.SSLCertVerificationError as exc:
+        return f"ssl:{host}", f"❌ <b>{escape(host)}</b>: certificado SSL vencido o inválido (<code>{escape(str(exc))}</code>)"
+    except (OSError, ssl.SSLError, TimeoutError):
+        return None
+
+    not_after = cert.get("notAfter") if cert else None
+    if not not_after:
+        return None
+    exp_ts = ssl.cert_time_to_seconds(not_after)
+    days_left = (exp_ts - datetime.now(timezone.utc).timestamp()) / 86400.0
+    if days_left <= 0:
+        return f"ssl:{host}", f"❌ <b>{escape(host)}</b>: certificado SSL vencido"
+    if days_left <= SSL_WARN_DAYS:
+        return f"ssl:{host}", f"⚠️ <b>{escape(host)}</b>: certificado SSL vence en <b>{int(days_left)} días</b>"
+    return None
+
+
+def collect_admin_health_alerts(
+    main_obs: list[dict],
+    pna_ok: bool,
+    state: dict,
+) -> tuple[list[str], list[str]]:
+    """Detecta fallos técnicos (SSL por vencer/vencido, PNA caída, datos viejos) respetando cooldown."""
+    issues: list[tuple[str, str]] = []
+    with ThreadPoolExecutor(max_workers=len(MONITORED_SSL_HOSTS)) as executor:
+        for res in executor.map(_check_single_ssl_host, MONITORED_SSL_HOSTS):
+            if res:
+                issues.append(res)
+
+    if not pna_ok:
+        issues.append(("pna:down", "⚠️ <b>Prefectura en vivo</b>: no respondió ni por proxy ni directo."))
+
+    if not main_obs:
+        issues.append(("data:empty", "❌ <b>Villa Paranacito</b>: sin datos recientes (ni INA ni PNA)."))
+    else:
+        try:
+            last_dt = datetime.fromisoformat(main_obs[-1]["timestart"].replace("Z", "+00:00"))
+            age_hours = (datetime.now(timezone.utc) - last_dt).total_seconds() / 3600.0
+            if age_hours > DATA_STALE_HOURS:
+                issues.append((
+                    "data:stale",
+                    f"⚠️ <b>Villa Paranacito</b>: último registro oficial tiene <b>{age_hours:.1f} h</b> de antigüedad.",
+                ))
+        except (ValueError, KeyError):
+            pass
+
+    now_utc = datetime.now(timezone.utc)
+    admin_map = state.get("admin_alerts") or {}
+    pending_keys: list[str] = []
+    pending_msgs: list[str] = []
+    for key, msg in issues:
+        last_iso = admin_map.get(key)
+        if last_iso:
+            try:
+                elapsed_h = (now_utc - datetime.fromisoformat(last_iso)).total_seconds() / 3600.0
+                if elapsed_h < ADMIN_ALERT_COOLDOWN_HOURS:
+                    continue
+            except ValueError:
+                pass
+        pending_keys.append(key)
+        pending_msgs.append(msg)
+
+    return pending_keys, pending_msgs
+
+
 def main() -> int:
-    main_obs, all_obs = fetch_all_stations()
+    main_obs, all_obs, pna_ok = fetch_all_stations()
     wx = analyze_weather(fetch_weather())
     siga = fetch_siga_inta()
     hid = fetch_hidraulica_rain()
@@ -2281,6 +2371,13 @@ def main() -> int:
 
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     chat_ids = parse_chat_ids(os.environ.get("TELEGRAM_CHAT_ID", ""))
+    admin_chat_ids = parse_chat_ids(os.environ.get("ADMIN_TELEGRAM_CHAT_ID", ""))
+    admin_keys, admin_msgs = collect_admin_health_alerts(main_obs, pna_ok, state)
+    admin_alert_text = (
+        "🛠️ <b>Alerta técnica — Monitor Villa Paranacito</b>\n\n" + "\n".join(admin_msgs)
+        if admin_msgs
+        else ""
+    )
 
     if "--dry-run" in sys.argv or not token or not chat_ids:
         if send_new_year:
@@ -2289,11 +2386,30 @@ def main() -> int:
         if send_pna_notice:
             print("--- MODO PRUEBA (Aviso certificado PNA) ---")
             print(PNA_CERT_NOTICE_MSG)
+        if admin_alert_text:
+            print("--- MODO PRUEBA (Aviso técnico Admin) ---")
+            print(admin_alert_text)
         print(f"--- MODO PRUEBA ({reason}) ---")
         print(message)
         if not token or not chat_ids:
             print("\nFaltan TELEGRAM_BOT_TOKEN o TELEGRAM_CHAT_ID para enviar.", file=sys.stderr)
         return 0
+
+    if admin_alert_text:
+        if admin_chat_ids:
+            admin_errors = []
+            for cid in admin_chat_ids:
+                try:
+                    send_telegram_message(token, cid, admin_alert_text, silent=False)
+                    print(f"Alerta técnica enviada a admin (chat {cid}).")
+                except (urllib.error.URLError, TimeoutError, http.client.HTTPException, json.JSONDecodeError, RuntimeError) as exc:
+                    admin_errors.append(f"chat {cid}: {exc}")
+            if admin_errors:
+                print("Errores al enviar alerta técnica: " + "; ".join(admin_errors), file=sys.stderr)
+            else:
+                state = save_alert_state(state, admin_alert_keys=admin_keys)
+        else:
+            print("Alerta técnica detectada (sin ADMIN_TELEGRAM_CHAT_ID configurado): " + " | ".join(admin_keys), file=sys.stderr)
 
     for should_send, flag_key, notice_msg, label in (
         (send_new_year, NEW_YEAR_2027_STATE_KEY, NEW_YEAR_2027_TELEGRAM_MSG, "saludo de Año Nuevo 2027"),
