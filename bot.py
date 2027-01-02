@@ -966,6 +966,33 @@ def format_hidraulica_summary(hid: dict | None) -> str:
     return ", ".join(f"{name}: {mm:.1f} mm" for name, mm in wet)
 
 
+def build_service_delay_notice(
+    main_obs: list[dict],
+    pna_ok: bool,
+    wx: dict | None = None,
+) -> str | None:
+    """Devuelve un aviso unificado si hay demora o caída en las fuentes oficiales."""
+    reasons: list[str] = []
+    if not pna_ok:
+        reasons.append("página de Prefectura sin respuesta")
+    if not main_obs:
+        reasons.append("sin datos recientes de Villa Paranacito")
+    else:
+        try:
+            last_dt = datetime.fromisoformat(main_obs[-1]["timestart"].replace("Z", "+00:00"))
+            age_hours = (datetime.now(timezone.utc) - last_dt).total_seconds() / 3600.0
+            if age_hours > DATA_STALE_HOURS:
+                reasons.append(f"sin lecturas nuevas hace {age_hours:.0f} hs")
+        except (ValueError, KeyError):
+            pass
+    if wx is None:
+        reasons.append("API de clima sin respuesta")
+    if not reasons:
+        return None
+    detail = "; ".join(reasons)
+    return f"Hay una demora en las fuentes oficiales ({detail}). Se actualizará automáticamente cuando se normalice."
+
+
 def build_message(
     main_obs: list[dict],
     all_obs: dict[int, list[dict]],
@@ -973,6 +1000,7 @@ def build_message(
     siga: dict | None = None,
     hid: dict | None = None,
     reason: str = "",
+    pna_ok: bool = True,
 ) -> str:
     """Arma el mensaje completo compacto en HTML para Telegram (<= 4096 caracteres)."""
     if not main_obs:
@@ -1074,9 +1102,14 @@ def build_message(
         *grouped_lines["tributary"],
         "🌊 <b>Río de la Plata:</b>",
         *grouped_lines["plata"],
+    ]
+    delay_notice = build_service_delay_notice(main_obs, pna_ok, wx)
+    if delay_notice:
+        lines.extend(["", f"⏳ <i>{escape(delay_notice)}</i>"])
+    lines.extend([
         "",
         f"<i>Auto: {now_arg}h (ARG) • Fuentes: PNA / INA / INTA SIGA / Hidráulica ER / AFE / DNOyL / Open-Meteo\n© 2026 Fabricio Agustín Sosa Leonetti</i>",
-    ]
+    ])
     text = "\n".join(lines)
     if len(text) > 4000:
         print(f"Advertencia: mensaje Telegram supera 4000 caracteres ({len(text)}); compactando espacios.", file=sys.stderr)
@@ -1407,6 +1440,7 @@ def build_html_page(
     siga: dict | None = None,
     hid: dict | None = None,
     history_obs: list[dict] | None = None,
+    pna_ok: bool = True,
 ) -> str:
     """Genera la página web estática (diseño Alerta Río — High-Contrast Hydro)."""
     now_dt = datetime.now(ARG_TZ)
@@ -1684,6 +1718,16 @@ def build_html_page(
         else ""
     )
 
+    delay_notice = build_service_delay_notice(main_obs, pna_ok, wx)
+    service_delay_banner_html = (
+        '<div role="status" class="bg-warning-container text-on-warning-container border border-warning/30 rounded-lg px-gutter-md py-gutter-sm flex items-center gap-gutter-sm mb-gutter-sm">'
+        '  <span class="material-symbols-outlined text-title-md shrink-0" aria-hidden="true">schedule</span>'
+        f'  <span class="font-body text-body-sm sm:text-body-md leading-relaxed">{escape(delay_notice)}</span>'
+        '</div>'
+        if delay_notice
+        else ""
+    )
+
     new_year_banner_html = (
         '<div id="newYearBanner" role="status" class="hidden bg-light-secondary-container dark:bg-dark-secondary-container text-light-on-secondary-container dark:text-dark-on-secondary-container border border-light-primary/30 dark:border-dark-primary/30 rounded-lg px-gutter-md py-gutter-md flex items-start justify-between gap-gutter-sm mb-gutter-sm">'
         f'  <span class="font-body text-body-sm sm:text-body-md leading-relaxed">{escape(NEW_YEAR_2027_WEB_MSG)}</span>'
@@ -1857,7 +1901,7 @@ def build_html_page(
       </div>
     </header>
 
-    <div class="max-w-[1200px] w-full mx-auto px-gutter-md lg:px-gutter-lg pt-gutter-md empty:hidden">{new_year_banner_html}{emergency_banner_html}</div>
+    <div class="max-w-[1200px] w-full mx-auto px-gutter-md lg:px-gutter-lg pt-gutter-md empty:hidden">{new_year_banner_html}{service_delay_banner_html}{emergency_banner_html}</div>
 
     <!-- Main Two-Column Command Bento -->
     <main class="flex-1 w-full max-w-[1200px] mx-auto px-gutter-md lg:px-gutter-lg py-gutter-md sm:py-gutter-lg grid grid-cols-1 lg:grid-cols-12 gap-gutter-lg sm:gap-gutter-xl items-start">
@@ -2353,7 +2397,7 @@ def main() -> int:
             print(f"Aviso: no se pudo leer histórico anual ({exc}); se usan los últimos 7 días.", file=sys.stderr)
         write_html_output(
             OUTPUT_HTML_PATH,
-            build_html_page(main_obs, all_obs, wx, siga=siga, hid=hid, history_obs=history_obs),
+            build_html_page(main_obs, all_obs, wx, siga=siga, hid=hid, history_obs=history_obs, pna_ok=pna_ok),
         )
 
     state = load_alert_state()
@@ -2367,7 +2411,7 @@ def main() -> int:
         state, PNA_CERT_NOTICE_KEY, PNA_CERT_NOTICE_START, PNA_CERT_NOTICE_END
     )
     send_now, reason, is_urgent, sent_slot = should_send_now(main_obs, all_obs, wx, force=force, state=state)
-    message = build_message(main_obs, all_obs, wx, siga=siga, hid=hid, reason=reason)
+    message = build_message(main_obs, all_obs, wx, siga=siga, hid=hid, reason=reason, pna_ok=pna_ok)
 
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     admin_chat_ids = parse_chat_ids(os.environ.get("ADMIN_TELEGRAM_CHAT_ID", ""))
